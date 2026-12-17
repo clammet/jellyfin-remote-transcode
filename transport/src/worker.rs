@@ -60,6 +60,20 @@ pub async fn listen(addr: String, key: [u8; 32], limit: usize, managed: bool) ->
         status: managed.then(|| watch::Sender::new(Default::default())),
     });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let update_signal = managed
+        .then(|| tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()))
+        .transpose()?;
+    let update = async {
+        let Some((mut requested, jobs)) = update_signal.zip(worker.status.as_ref()) else {
+            return std::future::pending().await;
+        };
+        requested.recv().await;
+        jobs.subscribe()
+            .wait_for(|active| active.is_empty())
+            .await?;
+        Ok(())
+    };
+    tokio::pin!(update);
     let connections = Arc::new(Semaphore::new(2 * limit + 16));
     let address = listener.local_addr()?;
     eprintln!("Listening on {address} ({limit} slots)");
@@ -71,6 +85,7 @@ pub async fn listen(addr: String, key: [u8; 32], limit: usize, managed: bool) ->
         let (sock, _) = tokio::select! {
             accepted = listener.accept() => accepted?,
             result = &mut report => return result,
+            result = &mut update => return result,
             _ = terminate.recv() => return Ok(()),
             _ = tokio::signal::ctrl_c() => return Ok(()),
         };
@@ -114,6 +129,9 @@ async fn serve(worker: &Worker, sock: TcpStream, key: &[u8; 32]) -> Result<()> {
         None
     };
 
+    // Track the slot before its first await. The idle update check and job
+    // admission run on the same current-thread runtime.
+    let activity = Activity::start(worker.status.as_ref(), predict);
     let dir = tempfile::Builder::new().prefix("jrt-").tempdir()?;
     let file = File::create(dir.path().join("input")).await?;
     let (progress, received) = watch::channel(0u64);
@@ -135,7 +153,6 @@ async fn serve(worker: &Worker, sock: TcpStream, key: &[u8; 32]) -> Result<()> {
         output.send(tx).ok();
     }
 
-    let activity = Activity::start(worker.status.as_ref(), predict);
     // The predictive connection keeps uploading even after a player claims
     // the job. Only the player gets segments and controls the running encoder.
     let input = async {

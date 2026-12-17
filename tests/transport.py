@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import socket
 import subprocess
 import tempfile
@@ -185,7 +186,26 @@ def run(folder):
             worker.stdin.close()
             assert worker.wait(5) == 0 and shutdown.wait(5) != 0
             assert not list(scratch.iterdir())
-        print("Authentication, streaming, seek, staging, prediction, live status, controls and app shutdown passed")
+
+    # A pending update must wait for an admitted job, even before encoding starts.
+    with managed_worker() as worker:
+        wait_streams(0)
+        with stall_upload(port, slow.stat().st_size // 2) as (host, held, release):
+            with bridge(slow, "update", host) as playback:
+                assert held.wait(5)
+                wait_streams(1, lambda s: not s["encoding"] and s["upload"] > 0)
+                worker.send_signal(signal.SIGUSR1)
+                try:
+                    worker.wait(0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    raise AssertionError("Worker exited while a job was still uploading")
+                release.set()
+                assert playback.wait(10) == 0 and worker.wait(5) == 0
+                decode("update.m3u8")
+                assert not list(scratch.iterdir())
+    print("Authentication, streaming, seek, staging, prediction, live status, controls, shutdown and idle updates passed")
 
 
 if __name__ == "__main__":

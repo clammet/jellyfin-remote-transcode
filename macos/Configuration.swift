@@ -39,7 +39,6 @@ struct Configuration: Codable, Equatable {
             return "Enter a port between 1 and 65535."
         }
         if !(1...256).contains(limit) { return "Choose between 1 and 256 streams." }
-        if executable == nil { return "Choose an executable FFmpeg file." }
         return nil
     }
 }

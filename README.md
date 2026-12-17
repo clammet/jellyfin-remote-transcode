@@ -8,6 +8,8 @@ This release targets [Jellyfin Server 12.4](https://github.com/jellyfin/jellyfin
 
 ## Build and install
 
+GitHub Actions builds both packages on pushes to `main` and publishes them together in [GitHub Releases](https://github.com/clammet/jellyfin-remote-transcode/releases). Use `RemoteTranscode-Linux-arm64.tar.gz` for a 64-bit Raspberry Pi 5 and `RemoteTranscode-macOS-arm64.zip` for an Apple silicon Mac.
+
 1. Install a current stable Rust toolchain, a .NET SDK capable of building `net10.0`, and Make. From the repository root, run `make package`. The result is a platform-specific archive under `dist` and an unpacked `dist/RemoteTranscode` folder.
 2. For a **64-bit Raspberry Pi** running Jellyfin, run `rustup target add aarch64-unknown-linux-musl` and `make package-pi` on the build machine. This creates `dist/RemoteTranscode-Linux-arm64.tar.gz` with a static Linux bridge. Stop Jellyfin and extract the appropriate archive into its plugins directory. The DLL and executable `jrt` must be side by side in the `RemoteTranscode` folder. Ensure the Jellyfin service account can execute the binary.
 3. On the worker, install FFmpeg. The [Jellyfin builds](https://github.com/jellyfin/jellyfin-ffmpeg/releases) are recommended for the full set of filters. On macOS, standard Homebrew FFmpeg also works for common VideoToolbox jobs. For the **[macOS menu bar app](#macos-menu-bar-app)**, follow the instructions below and skip to step 6. For a command-line worker, run `make transport` to build `transport/target/release/jrt` with Rust alone. If the platforms match, you can copy the packaged executable instead.
@@ -24,14 +26,16 @@ export JRT_FFMPEG="$(command -v ffmpeg)"
 
 ### macOS menu bar app
 
-On macOS 14 or later, install Rust and the Xcode command line tools, then run `make app`. This builds **`dist/Remote Transcode.app`** with its own copy of the worker. The build signs the app locally without an Apple developer account. A native Mac `make package` also builds the app alongside the server archive. The app alone needs no .NET SDK.
+On macOS 14 or later, unzip the Apple silicon release or install Rust and the Xcode command line tools and run `make app`. The local build produces **`dist/Remote Transcode.app`** with its own copy of the worker. Both builds use ad hoc signing. A native Mac `make package` also builds the app alongside the server archive. The app alone needs no .NET SDK.
 
 1. Move the app to Applications, open it and click the TV icon in the menu bar. Choose **Settings**.
 2. Paste an existing key or click **Generate Key** and **Copy Key**. The app saves the key in plain text in local preferences. Set the same value as `JRT_KEY` for the Jellyfin service and restart Jellyfin.
-3. For a remote Jellyfin server, replace `127.0.0.1` with the Mac’s private IP address. Use the same address and port in the plugin. Choose a stream limit and check the detected FFmpeg path. Use **Choose** for a custom executable.
+3. For a remote Jellyfin server, replace `127.0.0.1` with the Mac’s private IP address. Use the same address and port in the plugin. Choose a stream limit. On Apple silicon, check **Automatically update Jellyfin FFmpeg** to download and use Jellyfin’s latest `macarm64` build. You can also use the detected Homebrew FFmpeg or click **Choose** for a custom executable.
 4. Click **Save & Start**. The worker starts whenever the app opens. Enable **Open at Login** in the menu bar to start it when you sign in to macOS. If macOS requests approval, follow the link to Login Items in System Settings.
 
 Click the icon to see the listener, active streams, predictions and occupied slots. Each job shows upload progress and segments sent. When FFmpeg reports timing, the app also shows encoding speed and an estimated percentage of the requested encode, accounting for a seek. A full upload can finish well before encoding. Stream numbers are local to this worker session. The server keeps the original media paths private.
+
+While open, the Apple silicon app checks daily for app updates and, if enabled, Jellyfin FFmpeg updates. **Check for App Updates** in Settings checks immediately. Downloads can run during jobs. The app installs them once the worker is idle and relaunches itself after an app update. Automatic app updates require a writable app location.
 
 Stopping the worker, saving changed settings or quitting interrupts active jobs. **Stop Worker** lasts until you start the worker again or reopen the app. Avoid running a separate command-line worker on the same address and port.
 

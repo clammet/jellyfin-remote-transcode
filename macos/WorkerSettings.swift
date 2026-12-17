@@ -7,6 +7,12 @@ struct WorkerSettings: View {
     @State private var copied = false
     @State private var error: String?
 
+    private var validationError: String? {
+        if let message = draft.validationError { return message }
+        if !worker.managesFFmpeg && draft.executable == nil { return "Choose an executable FFmpeg file." }
+        return nil
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             Form {
@@ -35,6 +41,13 @@ struct WorkerSettings: View {
                     Text("Use this Mac’s private IP for a remote server. 127.0.0.1 accepts connections from this Mac only.")
                 }
                 Section {
+                    if ReleaseUpdates.Kind.ffmpeg.supported {
+                        Toggle("Automatically update Jellyfin FFmpeg", isOn: Binding(
+                            get: { worker.managesFFmpeg },
+                            set: { worker.setManagedFFmpeg($0) }
+                        ))
+                        .toggleStyle(.checkbox)
+                    }
                     HStack {
                         TextField("FFmpeg", text: $draft.ffmpeg, prompt: Text("Automatic"))
                         Button("Choose…") {
@@ -43,8 +56,22 @@ struct WorkerSettings: View {
                             if panel.runModal() == .OK, let url = panel.url { draft.ffmpeg = url.path }
                         }
                     }
-                    if draft.ffmpeg.isEmpty, let path = draft.executable {
+                    .disabled(worker.managedFFmpegPath != nil)
+                    if let path = worker.managedFFmpegPath ?? (draft.ffmpeg.isEmpty ? draft.executable : nil) {
                         Text(path).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let status = worker.updateStatus[.ffmpeg] {
+                        Text(status).font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                Section {
+                    Button("Check for App Updates") { worker.checkForUpdate(.app, now: true) }
+                        .disabled(!ReleaseUpdates.Kind.app.supported || worker.checking.contains(.app))
+                    if let status = worker.updateStatus[.app] {
+                        Text(status).font(.callout).foregroundStyle(.secondary)
+                    } else if !ReleaseUpdates.Kind.app.supported {
+                        Text("Automatic app updates are available on Apple silicon.")
+                            .font(.callout).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -52,9 +79,9 @@ struct WorkerSettings: View {
 
             Divider()
             HStack {
-                if let message = error ?? draft.validationError {
+                if let message = error ?? validationError {
                     Text(message).font(.callout).foregroundStyle(.secondary)
-                } else if worker.snapshot?.streams.isEmpty == false {
+                } else if draft != worker.config && worker.snapshot?.streams.isEmpty == false {
                     Text("Restarting will interrupt active jobs.").foregroundStyle(.orange)
                 }
                 Spacer()
@@ -68,13 +95,13 @@ struct WorkerSettings: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(draft.validationError != nil || worker.state == .stopping
+                .disabled(validationError != nil || worker.state == .stopping
                           || (worker.state == .listening && draft == worker.config))
             }
             .frame(minHeight: 32)
             .padding()
         }
-        .frame(width: 500, height: 520)
+        .frame(width: 500, height: 610)
         .onAppear {
             draft = worker.config
             error = nil
