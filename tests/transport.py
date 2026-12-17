@@ -1,5 +1,6 @@
 """Exercise the release binary through a TCP relay that withholds half the input."""
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import secrets
@@ -8,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 
-from jellyfin import FFMPEG, JRT, free_port, process, until
+from jellyfin import FFMPEG, JRT, free_port, until
 
 
 @contextmanager
@@ -82,8 +83,39 @@ def run(folder):
                         "-frames:v", "1", "-f", "null", "-"], check=True)
 
     worker_log = folder / "worker.log"
-    with process([JRT, "serve", endpoint, "2"], worker_log, env):
-        until(lambda: worker_log.stat().st_size > 0)
+    status = folder / "status.jsonl"
+
+    def wait_streams(count, matches=lambda *args: True):
+        streams = []
+
+        def ready():
+            # Ignore any partial line while the worker is publishing a snapshot.
+            snapshots = status.read_bytes().split(b"\n")[:-1]
+            if not snapshots:
+                return False
+            current = json.loads(snapshots[-1])
+            assert current["address"] == endpoint
+            streams[:] = current["streams"]
+            return len(streams) == count and matches(*streams)
+
+        until(ready, 5)
+        return streams
+
+    @contextmanager
+    def managed_worker():
+        with status.open("wb") as output, worker_log.open("wb") as log:
+            with subprocess.Popen([JRT, "managed", endpoint, "2"], stdin=subprocess.PIPE, stdout=output,
+                                  stderr=log, env={k: v for k, v in env.items() if k != "JRT_KEY"}) as worker:
+                worker.stdin.write((env["JRT_KEY"] + "\n").encode())
+                worker.stdin.flush()
+                try:
+                    yield worker
+                finally:
+                    if worker.poll() is None:
+                        worker.kill()
+
+    with managed_worker() as worker:
+        wait_streams(0)
         with bridge(fast, "denied", key=secrets.token_hex(32)) as wrong_key:
             assert wrong_key.wait(5) != 0 and not list(scratch.iterdir())
 
@@ -92,7 +124,10 @@ def run(folder):
                 assert held.wait(5)
                 until(lambda: (folder / "early0.ts").exists(), 6)
                 decode("early0.ts")
-                with bridge(slow, "seek", options=["-ss", "4"], start=4) as second:
+                stream, = wait_streams(1, lambda s: s["segments"] > 0)
+                assert 0 < stream["upload"] < 100
+                with bridge(slow, "seek", options=["-ss", "4", "-readrate", "8"], start=4) as second:
+                    wait_streams(2, lambda _, seek: seek["duration"] == 20)
                     assert second.wait(10) == 0
                     decode("seek4.ts")
                     assert not (folder / "seek0.ts").exists()
@@ -105,6 +140,7 @@ def run(folder):
             with bridge(slow, "staged", host) as staged:
                 assert held.wait(5)
                 until(lambda: any(f.stat().st_size >= slow.stat().st_size // 3 for f in scratch.glob("*/input")))
+                wait_streams(1, lambda s: not s["encoding"] and s["upload"] > 0)
                 assert worker_log.read_text().count("FFmpeg running") == 2
                 release.set()
                 assert staged.wait(10) == 0
@@ -115,8 +151,11 @@ def run(folder):
             with bridge(fast, "future", host, mode="predict") as prediction:
                 assert held.wait(5)
                 until(lambda: any(scratch.rglob("jrt1.ts")), 6)
+                predicted, = wait_streams(1, lambda s: s["prediction"] and s["paused"])
                 with bridge(fast, "claimed") as playback:
                     until(lambda: (folder / "claimed0.ts").exists(), 5)
+                    claimed, = wait_streams(1, lambda s: not s["prediction"] and not s["paused"])
+                    assert claimed["id"] == predicted["id"]
                     decode("claimed0.ts")
                     assert not (folder / "future0.ts").exists()
                     assert playback.poll() is None and prediction.poll() is None
@@ -127,11 +166,26 @@ def run(folder):
 
         with bridge(fast, "cancel", options=["-re"]) as cancel:
             until(lambda: (folder / "cancel0.ts").exists(), 8)
+            stream, = wait_streams(1, lambda s: (s["elapsed"] or 0) > 0)
+            assert stream["duration"] == 24 and stream["elapsed"] < 24 and stream["upload"] == 100
+            cancel.stdin.write(b"p")
+            cancel.stdin.flush()
+            wait_streams(1, lambda s: s["paused"])
+            cancel.stdin.write(b"u")
+            cancel.stdin.flush()
+            wait_streams(1, lambda s: not s["paused"])
             cancel.stdin.write(b"q")
             cancel.stdin.flush()
             assert cancel.wait(3) == 0
         until(lambda: not list(scratch.iterdir()), 5)
-        print("Authentication, partial upload, concurrent seek, full staging, live prediction handoff and cancellation passed")
+        wait_streams(0)
+        assert env["JRT_KEY"] not in status.read_text() and fast.name not in status.read_text()
+        with bridge(fast, "shutdown", options=["-re"]) as shutdown:
+            wait_streams(1, lambda s: s["encoding"])
+            worker.stdin.close()
+            assert worker.wait(5) == 0 and shutdown.wait(5) != 0
+            assert not list(scratch.iterdir())
+        print("Authentication, streaming, seek, staging, prediction, live status, controls and app shutdown passed")
 
 
 if __name__ == "__main__":

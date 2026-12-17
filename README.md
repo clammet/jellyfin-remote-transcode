@@ -10,7 +10,7 @@ This release targets [Jellyfin Server 12.4](https://github.com/jellyfin/jellyfin
 
 1. Install a current stable Rust toolchain, a .NET SDK capable of building `net10.0`, and Make. From the repository root, run `make package`. The result is a platform-specific archive under `dist` and an unpacked `dist/RemoteTranscode` folder.
 2. For a **64-bit Raspberry Pi** running Jellyfin, run `rustup target add aarch64-unknown-linux-musl` and `make package-pi` on the build machine. This creates `dist/RemoteTranscode-Linux-arm64.tar.gz` with a static Linux bridge. Stop Jellyfin and extract the appropriate archive into its plugins directory. The DLL and executable `jrt` must be side by side in the `RemoteTranscode` folder. Ensure the Jellyfin service account can execute the binary.
-3. On the worker, install FFmpeg. The [Jellyfin builds](https://github.com/jellyfin/jellyfin-ffmpeg/releases) are recommended for the full set of filters. On macOS, standard Homebrew FFmpeg also works for common VideoToolbox jobs. Run `make transport` on the worker to build `transport/target/release/jrt` with Rust alone. If the platforms match, you can copy the packaged executable instead.
+3. On the worker, install FFmpeg. The [Jellyfin builds](https://github.com/jellyfin/jellyfin-ffmpeg/releases) are recommended for the full set of filters. On macOS, standard Homebrew FFmpeg also works for common VideoToolbox jobs. For the **[macOS menu bar app](#macos-menu-bar-app)**, follow the instructions below and skip to step 6. For a command-line worker, run `make transport` to build `transport/target/release/jrt` with Rust alone. If the platforms match, you can copy the packaged executable instead.
 4. Generate one key with `openssl rand -hex 32`. Set **the same 64 hex characters** as the `JRT_KEY` environment variable for the Jellyfin service and the worker. Keep the key in a private service configuration or secret store. Restart Jellyfin after setting it.
 5. Start the worker with the command below. This example selects the first FFmpeg on your PATH. To use a portable build, set `JRT_FFMPEG` to its extracted executable instead. Replace the example private address with an address on the worker. For a single-machine test use `127.0.0.1:9876` on both sides.
 
@@ -22,7 +22,20 @@ export JRT_FFMPEG="$(command -v ffmpeg)"
 6. In **Dashboard → Plugins → Remote Transcode**, set the worker host and port, check **Enable remote transcoding**, and save. **Predictive transcode** is optional. Both switches default to off. Changes apply to new jobs. Select the worker's acceleration settings under **Dashboard → Playback → Transcoding** before starting playback.
 7. Play a local video and select a lower playback quality to trigger an HLS transcode. Check the worker for an FFmpeg start and Jellyfin's transcode log for the bridge. A direct play session leaves the worker idle.
 
-### Worker settings
+### macOS menu bar app
+
+On macOS 14 or later, install Rust and the Xcode command line tools, then run `make app`. This builds **`dist/Remote Transcode.app`** with its own copy of the worker. The build signs the app locally without an Apple developer account. A native Mac `make package` also builds the app alongside the server archive. The app alone needs no .NET SDK.
+
+1. Move the app to Applications, open it and click the TV icon in the menu bar. Choose **Settings**.
+2. Paste an existing key or click **Generate Key** and **Copy Key**. The app saves the key in plain text in local preferences. Set the same value as `JRT_KEY` for the Jellyfin service and restart Jellyfin.
+3. For a remote Jellyfin server, replace `127.0.0.1` with the Mac’s private IP address. Use the same address and port in the plugin. Choose a stream limit and check the detected FFmpeg path. Use **Choose** for a custom executable.
+4. Click **Save & Start**. The worker starts whenever the app opens. Enable **Open at Login** in the menu bar to start it when you sign in to macOS. If macOS requests approval, follow the link to Login Items in System Settings.
+
+Click the icon to see the listener, active streams, predictions and occupied slots. Each job shows upload progress and segments sent. When FFmpeg reports timing, the app also shows encoding speed and an estimated percentage of the requested encode, accounting for a seek. A full upload can finish well before encoding. Stream numbers are local to this worker session. The server keeps the original media paths private.
+
+Stopping the worker, saving changed settings or quitting interrupts active jobs. **Stop Worker** lasts until you start the worker again or reopen the app. Avoid running a separate command-line worker on the same address and port.
+
+### Command-line worker settings
 
 | Setting | Effect |
 | --- | --- |
@@ -61,8 +74,8 @@ Unclaimed predictions expire after three minutes. At least one worker slot is re
 
 ## Verification
 
-Run `make check` for the plugin build, Rust formatting, Clippy and unit tests. For the full suite, install Python 3, set `JELLYFIN` to the Jellyfin server executable and `JRT_FFMPEG` to Jellyfin FFmpeg with its matching ffprobe alongside it, then run `make integration`.
+Run `make check` for the plugin build, Rust formatting, Clippy and unit tests. On macOS this also checks the app’s property list and Swift sources. For the full suite, install Python 3, set `JELLYFIN` to the Jellyfin server executable and `JRT_FFMPEG` to Jellyfin FFmpeg with its matching ffprobe alongside it, then run `make integration`.
 
-The tests generate temporary videos and run a disposable server and worker on loopback. They decode real HLS responses, exercise queue and episode prediction, check that failures never launch local playback transcoding, and verify direct play during an outage. The transport test withholds half an upload to test early segment delivery, concurrent seeks and adoption of an in-progress job.
+The tests generate temporary videos and run a disposable server and worker on loopback. They decode real HLS responses, exercise queue and episode prediction, check that failures never launch local playback transcoding, and verify direct play during an outage. The transport test withholds half an upload to test early segment delivery, concurrent seeks and adoption of an in-progress job. It checks the app’s status feed during these operations, pause and resume, cancellation and shutdown.
 
 On a Mac, run `JRT_TEST_VIDEOTOOLBOX=1 python3 tests/jellyfin.py` to hide VideoToolbox from Jellyfin's server probes, verify the worker's actual hardware arguments, and check that selecting an unavailable encoder fails. Set `JRT_TEST_WORKER_FFMPEG` to a different FFmpeg executable to test that build on the worker while keeping Jellyfin's own FFmpeg on the server.
