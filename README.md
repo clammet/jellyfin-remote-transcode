@@ -1,1 +1,68 @@
-# jellyfin-remote-transcode
+# Jellyfin Remote Transcode
+
+Run Jellyfin's on-demand HLS jobs on a second machine without mounting the media library there. Jellyfin handles authorization, playback URLs, playlists, segment requests and cache cleanup. A Rust executable called `jrt` runs in two places. Jellyfin launches it as a bridge for each eligible job, and the remote machine runs it as a persistent FFmpeg worker.
+
+This release targets [Jellyfin Server 12.4](https://github.com/jellyfin/jellyfin/releases/tag/v12.4) and .NET 10. The transport uses Unix process control on Linux and macOS. The integration suite has been run on Apple silicon macOS with Jellyfin FFmpeg 8.1.3.
+
+**Remote mode never falls back to local playback transcoding.** With the plugin loaded and enabled, a missing, busy or unreachable worker, a rejected command or an unsupported job fails the request. Direct play works without the worker. The switch defaults to off. Disabling or removing the plugin restores Jellyfin's normal local behavior.
+
+## Build and install
+
+1. Install a current stable Rust toolchain, a .NET SDK capable of building `net10.0`, and Make. From the repository root, run `make package`. The result is a platform-specific archive under `dist` and an unpacked `dist/RemoteTranscode` folder.
+2. For a **64-bit Raspberry Pi** running Jellyfin, run `rustup target add aarch64-unknown-linux-musl` and `make package-pi` on the build machine. This creates `dist/RemoteTranscode-Linux-arm64.tar.gz` with a static Linux bridge. Stop Jellyfin and extract the appropriate archive into its plugins directory. The DLL and executable `jrt` must be side by side in the `RemoteTranscode` folder. Ensure the Jellyfin service account can execute the binary.
+3. On the worker, install FFmpeg. The [Jellyfin builds](https://github.com/jellyfin/jellyfin-ffmpeg/releases) are recommended for the full set of filters. On macOS, standard Homebrew FFmpeg also works for common VideoToolbox jobs. Run `make transport` on the worker to build `transport/target/release/jrt` with Rust alone. If the platforms match, you can copy the packaged executable instead.
+4. Generate one key with `openssl rand -hex 32`. Set **the same 64 hex characters** as the `JRT_KEY` environment variable for the Jellyfin service and the worker. Keep the key in a private service configuration or secret store. Restart Jellyfin after setting it.
+5. Start the worker with the command below. This example selects the first FFmpeg on your PATH. To use a portable build, set `JRT_FFMPEG` to its extracted executable instead. Replace the example private address with an address on the worker. For a single-machine test use `127.0.0.1:9876` on both sides.
+
+```sh
+export JRT_FFMPEG="$(command -v ffmpeg)"
+./transport/target/release/jrt serve 192.168.1.20:9876 4
+```
+
+6. In **Dashboard → Plugins → Remote Transcode**, set the worker host and port, check **Enable remote transcoding**, and save. **Predictive transcode** is optional. Both switches default to off. Changes apply to new jobs. Select the worker's acceleration settings under **Dashboard → Playback → Transcoding** before starting playback.
+7. Play a local video and select a lower playback quality to trigger an HLS transcode. Check the worker for an FFmpeg start and Jellyfin's transcode log for the bridge. A direct play session leaves the worker idle.
+
+### Worker settings
+
+| Setting | Effect |
+| --- | --- |
+| `serve HOST:PORT [MAX_JOBS]` | Listen for TCP connections. The default limit is 4 concurrent jobs. The accepted range is 1–256. |
+| `JRT_FFMPEG` | Worker FFmpeg executable. Defaults to `ffmpeg` on the service's PATH. Use a fully resolved path for a custom build. |
+| `TMPDIR` | Worker scratch space. Allow room for a full source file per active or predicted job plus pending HLS output. |
+| `JRT_KEY` | A unique 32-byte random key encoded as hex, shared by the two services. |
+
+Use a private network and restrict the listening port to the Jellyfin machine. Each connection uses the Noise NNpsk0 handshake and authenticated, encrypted frames. Treat key holders as trusted operators. They can submit media and FFmpeg codec and filter settings. Run the worker as an unprivileged account with limited filesystem access and keep FFmpeg updated.
+
+## Playback behavior
+
+- The plugin decorates Jellyfin's stock `ITranscodeManager` and injects a routed `IMediaEncoder` into the manager and `EncodingHelper`. Leave Jellyfin's local FFmpeg and ffprobe installed for startup checks, library scans and image extraction. The plugin only controls playback jobs that go through the transcode manager. Avoid other plugins that replace it.
+- Each bridge sends one file and Jellyfin's encoding arguments over an independent connection. The worker uses private per-job directories, fixed output names and a bounded number of FFmpeg processes. The bridge forwards FFmpeg diagnostics and Jellyfin's pause, resume and stop commands.
+- The worker writes a temporary copy as bytes arrive. For streamable inputs it simultaneously feeds the growing copy to FFmpeg. For MP4 and MOV the bridge checks whether the initialization box precedes media data. Tail-indexed MP4, seeks and conservative cases such as AVI and MXF wait for the full file. A failed pipe gets one seekable retry on the same worker with the same encoder before any media is published. A new seek job can require another full upload.
+- Completed MPEG-TS or fragmented MP4 segments, including the fMP4 initialization segment, return to Jellyfin as soon as they are ready. The bridge atomically renames each file to Jellyfin's requested cache path and restores native names in the final VOD playlist. The client keeps using the normal Jellyfin HLS endpoints.
+- Remote mode accepts single-file VOD HLS requests. Transcodes for live streams, progressive output, disc sources, external audio, subtitle burn-in and complex filter graphs are rejected. A client that needs one of these modes may report a playback error.
+
+## Hardware acceleration
+
+For a Raspberry Pi server and a Mac worker, select **Apple VideoToolBox** under **Dashboard → Playback → Transcoding** and check **Enable hardware encoding**. Select the input codecs for hardware decoding separately. Leave acceleration off for CPU transcoding on the worker.
+
+Jellyfin normally checks local encoder availability even after you select a hardware backend. For remote HLS video requests the plugin overrides that check before Jellyfin constructs encoder-specific arguments. It checks the resulting encoder against your selection and adds worker device and decoding arguments when the server's OS omits them. For example, H.264 encoding with VideoToolbox requests `h264_videotoolbox` even if the server has no VideoToolbox support. If the worker cannot run that encoder the job fails. Stream copy still bypasses video encoding.
+
+The worker needs the selected hardware, drivers and matching FFmpeg codecs. There is no automatic device discovery. Jellyfin may generate software filters such as scaling when the server lacks a hardware filter pipeline. These filters run on the worker too.
+
+On Apple silicon, Homebrew FFmpeg 9.1 passed the H.264 VideoToolbox HLS test with scaling. It lacks the `tonemap_videotoolbox` and `overlay_videotoolbox` filters present in the portable 8.1.3-Jellyfin build. Use the portable build if Jellyfin requests those filters. See [Jellyfin's Mac acceleration guide](https://jellyfin.org/docs/general/post-install/transcoding/hardware-acceleration/apple/).
+
+## Predictive transcode
+
+During the last 90 seconds of an eligible HLS video, the plugin uses the next item in the client's reported queue. If there is no next queue entry, it checks Jellyfin's episode order for the current user. It requires playback progress, a play-session ID, a known duration, access to the next video and transcoding permissions.
+
+The worker starts a speculative job using the current encoding profile at segment zero. It suspends the encoder once it sees two complete segments, enough for Jellyfin's look-ahead check. A matching request takes over the same job, even during upload. The file path fingerprint, modification time, length and normalized FFmpeg arguments must match. Different quality, track selection or a seek can cause a miss.
+
+Unclaimed predictions expire after three minutes. At least one worker slot is reserved from predictions, so set the job limit to at least two to use this feature. Prediction can transfer an entire file that the user never plays. Disabling the toggle prevents new predictions and lets existing work finish or expire.
+
+## Verification
+
+Run `make check` for the plugin build, Rust formatting, Clippy and unit tests. For the full suite, install Python 3, set `JELLYFIN` to the Jellyfin server executable and `JRT_FFMPEG` to Jellyfin FFmpeg with its matching ffprobe alongside it, then run `make integration`.
+
+The tests generate temporary videos and run a disposable server and worker on loopback. They decode real HLS responses, exercise queue and episode prediction, check that failures never launch local playback transcoding, and verify direct play during an outage. The transport test withholds half an upload to test early segment delivery, concurrent seeks and adoption of an in-progress job.
+
+On a Mac, run `JRT_TEST_VIDEOTOOLBOX=1 python3 tests/jellyfin.py` to hide VideoToolbox from Jellyfin's server probes, verify the worker's actual hardware arguments, and check that selecting an unavailable encoder fails. Set `JRT_TEST_WORKER_FFMPEG` to a different FFmpeg executable to test that build on the worker while keeping Jellyfin's own FFmpeg on the server.

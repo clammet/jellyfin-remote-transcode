@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html>
+<head><title>Remote Transcode</title></head>
+<body>
+<div id="remoteTranscodePage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
+    <div data-role="content">
+        <div class="content-primary">
+            <h1>Remote Transcode</h1>
+            <form id="remoteTranscodeSettings">
+                <label class="checkboxContainer">
+                    <input is="emby-checkbox" type="checkbox" id="jrtEnabled">
+                    <span>Enable remote transcoding</span>
+                </label>
+                <p class="fieldDescription">While enabled, playback transcodes must run on the worker. Unsupported jobs and worker failures stop playback. Direct play still works. Turning this off restores local transcoding.</p>
+                <div class="inputContainer">
+                    <input is="emby-input" type="text" id="jrtWorker" label="Worker host and port" required pattern="[^\s\/]+:[0-9]{1,5}" placeholder="worker.local:9876">
+                    <div class="fieldDescription">Set the same JRT_KEY on both machines. Select the worker's hardware acceleration method under Playback → Transcoding. Changes apply to new jobs.</div>
+                </div>
+                <label class="checkboxContainer">
+                    <input is="emby-checkbox" type="checkbox" id="jrtPredict">
+                    <span>Predictive transcode</span>
+                </label>
+                <p class="fieldDescription">During the final 90 seconds, prepare the next queued video or episode using a spare worker slot. This can transfer the whole next file.</p>
+                <button is="emby-button" type="submit" class="raised button-submit block"><span>Save</span></button>
+            </form>
+        </div>
+    </div>
+    <script>
+    (function () {
+        const id = 'ce6c4aeb-57d3-4b58-84c7-3bef893a96bd';
+        const page = document.getElementById('remoteTranscodePage');
+        const enabled = page.querySelector('#jrtEnabled');
+        const worker = page.querySelector('#jrtWorker');
+        const predict = page.querySelector('#jrtPredict');
+        worker.addEventListener('input', () => worker.setCustomValidity(''));
+        page.addEventListener('pageshow', async function () {
+            const config = await ApiClient.getPluginConfiguration(id);
+            enabled.checked = config.Enabled;
+            worker.value = config.Worker;
+            predict.checked = config.PredictiveTranscode;
+        });
+        page.querySelector('form').addEventListener('submit', async function (event) {
+            event.preventDefault();
+            const port = Number(worker.value.slice(worker.value.lastIndexOf(':') + 1));
+            if (!Number.isInteger(port) || port < 1 || port > 65535) {
+                worker.setCustomValidity('Enter a port from 1 to 65535.');
+                worker.reportValidity();
+                return;
+            }
+            const config = await ApiClient.getPluginConfiguration(id);
+            config.Enabled = enabled.checked;
+            config.Worker = worker.value.trim();
+            config.PredictiveTranscode = predict.checked;
+            const result = await ApiClient.updatePluginConfiguration(id, config);
+            Dashboard.processPluginConfigurationUpdateResult(result);
+        });
+    })();
+    </script>
+</div>
+</body>
+</html>

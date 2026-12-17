@@ -1,0 +1,275 @@
+"""Start a disposable Jellyfin 12.4 instance and exercise the real HLS controller."""
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from contextlib import contextmanager
+
+ROOT = Path(__file__).resolve().parents[1]
+JRT = ROOT / "transport/target/release/jrt"
+DLL = ROOT / "plugin/bin/Release/net10.0/Jellyfin.Plugin.RemoteTranscode.dll"
+CONFIG = "Plugins/ce6c4aeb-57d3-4b58-84c7-3bef893a96bd/Configuration"
+FFMPEG = Path(shutil.which(os.environ.get("JRT_FFMPEG", "ffmpeg"))).resolve()
+VIDEOTOOLBOX = os.environ.get("JRT_TEST_VIDEOTOOLBOX") == "1"
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@contextmanager
+def process(cmd, log, env):
+    with log.open("wb") as output:
+        child = subprocess.Popen(cmd, stdout=output, stderr=subprocess.STDOUT, env=env)
+        try:
+            yield child
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+
+def until(predicate, seconds=30):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.2)
+    raise TimeoutError(predicate)
+
+
+def record_ffmpeg(folder, role):
+    # Record actual playback processes, including any retries. Mask only server probes.
+    shim = folder / role / "ffmpeg"
+    shim.parent.mkdir()
+    if role == "server":
+        shim.with_name("ffprobe").symlink_to(FFMPEG.with_name("ffprobe"))
+    shim.write_text(f"#!{sys.executable}\n" + r"""
+import json, os, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+folder = Path(__file__).parent
+ffmpeg = os.environ["JRT_TEST_REAL_FFMPEG"]
+if "-codec:v:0" in args or "-hls_segment_filename" in args:
+    with (folder / "calls.jsonl").open("a") as calls:
+        print(json.dumps(args), file=calls)
+if folder.name == "server" and os.environ.get("JRT_TEST_VIDEOTOOLBOX") == "1" and set(args).intersection(
+        {"-encoders", "-hwaccels", "-decoders", "-filters"}):
+    result = subprocess.run([ffmpeg, *args], capture_output=True)
+    for stream, data in [(sys.stdout, result.stdout), (sys.stderr, result.stderr)]:
+        stream.buffer.writelines(line for line in data.splitlines(True) if b"videotoolbox" not in line.lower())
+    sys.exit(result.returncode)
+os.execv(ffmpeg, [ffmpeg, *args])
+""")
+    shim.chmod(0o755)
+    return shim
+
+
+def run(folder):
+    port = free_port()
+    endpoint = f"127.0.0.1:{free_port()}"
+    plugins = folder / "data/plugins/RemoteTranscode"
+    plugins.mkdir(parents=True)
+    shutil.copy2(JRT, plugins)
+    shutil.copy2(DLL, plugins)
+    config = folder / "config"
+    config.mkdir()
+    (config / "network.xml").write_text(
+        f"<NetworkConfiguration><InternalHttpPort>{port}</InternalHttpPort>"
+        "<LocalNetworkAddresses><string>127.0.0.1</string></LocalNetworkAddresses>"
+        "<AutoDiscovery>false</AutoDiscovery><EnableRemoteAccess>false</EnableRemoteAccess>"
+        "</NetworkConfiguration>"
+    )
+    media = folder / "media"
+    media.mkdir()
+    for name, flags in [("Aurora", ["-movflags", "+faststart"]), ("Borealis", [])]:
+        subprocess.run([FFMPEG, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
+                        "-f", "lavfi", "-i", "sine", "-t", "12", "-c:v", "libx264", "-preset", "ultrafast",
+                        "-c:a", "aac", *flags, media / f"{name}.mp4"], check=True)
+    env = dict(os.environ, JRT_KEY=secrets.token_hex(32), JRT_TEST_REAL_FFMPEG=str(FFMPEG))
+    worker_env = dict(env, JRT_FFMPEG=str(record_ffmpeg(folder, "worker")),
+                      JRT_TEST_REAL_FFMPEG=shutil.which(os.environ.get("JRT_TEST_WORKER_FFMPEG", str(FFMPEG))))
+    server = [os.environ["JELLYFIN"], "--nowebclient", "--nonetchange", "--ffmpeg", record_ffmpeg(folder, "server"),
+              "-d", folder / "data", "-C", folder / "cache", "-c", config, "-l", folder / "logs"]
+    auth = 'MediaBrowser Client="JRT", Device="Test", DeviceId="jrt", Version="1"'
+
+    def api(path, body=None, **params):
+        url = f"http://127.0.0.1:{port}/{path}?" + urllib.parse.urlencode(params)
+        request = urllib.request.Request(url, headers={"Authorization": auth, "Content-Type": "application/json"},
+                                         data=json.dumps(body).encode() if body is not None else None)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                data = response.read()
+                return json.loads(data) if data and "json" in response.headers.get_content_type() else data
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(path, error.code, error.read()[:512]) from error
+
+    def started():
+        if instance.poll() is not None:
+            raise RuntimeError("server stopped")
+        try:
+            return "Startup complete" in (folder / "server.log").read_text() and bool(api("System/Info/Public"))
+        except (OSError, RuntimeError):
+            return False
+
+    def videos(kind="Video"):
+        return api("Items", Recursive=True, IncludeItemTypes=kind, SortBy="SortName")["Items"]
+
+    def add_library(name, collection, path, kind):
+        api("Library/VirtualFolders", {"LibraryOptions": {
+            "EnableRealtimeMonitor": False, "EnablePhotos": False, "EnableInternetProviders": False}},
+            name=name, collectionType=collection, paths=path, refreshLibrary=True)
+        # A fresh library can take one scan to register its root folder.
+        time.sleep(1)
+        if not videos(kind):
+            api("Library/Refresh", {})
+        until(lambda: len(videos(kind)) == 2 and all(v.get("RunTimeTicks") for v in videos(kind)))
+        return [v["Id"] for v in videos(kind)]
+
+    def segment(item, session, ext="ts", index=0):
+        return api(f"Videos/{item}/hls1/main/{index}.{ext}", MediaSourceId=item,
+                   PlaySessionId=session, DeviceId="jrt", SegmentContainer=ext, SegmentLength=3,
+                   MaxWidth=256 if VIDEOTOOLBOX else 320,
+                   RuntimeTicks=max(0, index)*30000000, ActualSegmentLengthTicks=30000000,
+                   VideoCodec="h264", AudioCodec="aac", VideoBitRate=450000, AudioBitRate=96000,
+                   AllowVideoStreamCopy=False, AllowAudioStreamCopy=False, EnableAutoStreamCopy=False)
+
+    def decode(data):
+        subprocess.run([FFMPEG, "-loglevel", "error", "-xerror", "-i", "pipe:0", "-frames:v", "1",
+                        "-f", "null", "-"], input=data, check=True)
+
+    @contextmanager
+    def expect_failure():
+        try:
+            yield
+        except RuntimeError as error:
+            assert 500 <= error.args[1] < 600, error
+        else:
+            raise AssertionError("Jellyfin served a transcode despite a remote failure")
+
+    def select_hardware(backend):
+        path = "System/Configuration/encoding"
+        api(path, dict(api(path), HardwareAccelerationType=backend, EnableHardwareEncoding=True,
+                       HardwareDecodingCodecs=["h264"]))
+
+    def worker_calls():
+        return [json.loads(line) for line in (folder / "worker/calls.jsonl").read_text().splitlines()]
+
+    local = folder / "server/calls.jsonl"
+    worker_log = folder / "worker.log"
+    with process([JRT, "serve", endpoint], worker_log, worker_env), process(server, folder / "server.log", env) as instance:
+        until(started, 60)
+        password = secrets.token_hex(16)
+        api("Startup/User")
+        api("Startup/User", {"Name": "test", "Password": password})
+        api("Startup/Complete", {})
+        login = api("Users/AuthenticateByName", {"Username": "test", "Pw": password})
+        auth += f', Token="{login["AccessToken"]}"'
+        api("web/ConfigurationPage", name="Remote Transcode")
+        settings = api(CONFIG)
+        assert not settings["Enabled"]
+        settings.update(Enabled=True, Worker=endpoint, PredictiveTranscode=True)
+        api(CONFIG, settings)
+        if VIDEOTOOLBOX:
+            select_hardware("videotoolbox")
+        first, second = add_library("Local Media", "homevideos", media, "Video")
+        session = secrets.token_hex(16)
+        decode(segment(first, session))
+        assert "FFmpeg running (pipe)" in worker_log.read_text()
+        playing = dict(ItemId=first, MediaSourceId=first, PlaySessionId=session, PlayMethod="Transcode",
+                       NowPlayingQueue=[{"Id": first}, {"Id": second}], PositionTicks=0, CanSeek=True)
+        api("Sessions/Playing", playing)
+        api("Sessions/Playing/Progress", dict(playing, PositionTicks=80000000))
+        until(lambda: "FFmpeg running (file)" in worker_log.read_text(), 10)
+        decode(segment(second, secrets.token_hex(16)))
+        assert worker_log.read_text().count("FFmpeg running") == 2, "prediction was not reused"
+        session = secrets.token_hex(16)
+        init = segment(first, session, "mp4", -1)
+        decode(init + segment(first, session, "mp4"))
+        assert worker_log.read_text().count("FFmpeg running") == 3
+        assert not local.exists(), "a remote request ran FFmpeg on the server"
+        api(CONFIG, dict(settings, Enabled=False))
+        decode(segment(second, secrets.token_hex(16)))
+        assert worker_log.read_text().count("FFmpeg running") == 3, "disabled plugin started a remote job"
+        native_args = json.loads(local.read_text())
+        if VIDEOTOOLBOX:
+            assert native_args[native_args.index("-codec:v:0") + 1] == "libx264", native_args
+        api(CONFIG, dict(settings, Worker=f"127.0.0.1:{free_port()}"))
+        with expect_failure():
+            segment(first, secrets.token_hex(16))
+        direct = api(f"Videos/{first}/stream", Static=True, MediaSourceId=first)
+        assert direct == (media / "Aurora.mp4").read_bytes()
+        api(CONFIG, dict(settings, Worker="invalid"))
+        with expect_failure():
+            segment(second, secrets.token_hex(16))
+        api(CONFIG, settings)
+        with expect_failure():
+            api(f"Videos/{second}/stream.mp4", MediaSourceId=second, PlaySessionId=secrets.token_hex(16),
+                VideoCodec="h264", AudioCodec="aac", VideoBitRate=450000, MaxWidth=256,
+                AllowVideoStreamCopy=False, AllowAudioStreamCopy=False, EnableAutoStreamCopy=False)
+        (plugins / "jrt").rename(plugins / "jrt.missing")
+        with expect_failure():
+            segment(first, secrets.token_hex(16))
+        (plugins / "jrt.missing").rename(plugins / "jrt")
+        assert json.loads(local.read_text()) == native_args
+        assert worker_log.read_text().count("FFmpeg running") == 3
+
+        # No queue supplied. Jellyfin's episode order should provide the next video.
+        shows = folder / "shows"
+        season = shows / "Test Series" / "Season 01"
+        season.mkdir(parents=True)
+        shutil.copy(media / "Aurora.mp4", season / "Test Series S01E01.mp4")
+        shutil.copy(media / "Borealis.mp4", season / "Test Series S01E02.mp4")
+        first, second = add_library("Shows", "tvshows", shows, "Episode")
+        session = secrets.token_hex(16)
+        decode(segment(first, session))
+        playing = dict(ItemId=first, MediaSourceId=first, PlaySessionId=session, PlayMethod="Transcode",
+                       PositionTicks=0, CanSeek=True)
+        api("Sessions/Playing", playing)
+        api("Sessions/Playing/Progress", dict(playing, PositionTicks=80000000))
+        until(lambda: worker_log.read_text().count("FFmpeg running") == 5, 10)
+        decode(segment(second, secrets.token_hex(16)))
+        assert worker_log.read_text().count("FFmpeg running") == 5
+        if VIDEOTOOLBOX:
+            calls = worker_calls()
+            assert len(calls) == 5
+            for args in calls:
+                assert args[args.index("-codec:v:0") + 1] == "h264_videotoolbox", args
+                assert args[args.index("-hwaccel") + 1] == "videotoolbox", args
+            # A Mac lacks NVENC. An unavailable selection must reach FFmpeg
+            # unchanged and fail, including on any seekable input retry.
+            select_hardware("nvenc")
+            with expect_failure():
+                segment(first, secrets.token_hex(16))
+            rejected = worker_calls()[len(calls):]
+            assert rejected
+            for args in rejected:
+                assert args[args.index("-codec:v:0") + 1] == "h264_nvenc", args
+        assert json.loads(local.read_text()) == native_args
+        print("Jellyfin TS, fMP4, queue and episode prediction, toggle and remote-only failures passed")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as temp:
+        try:
+            run(Path(temp))
+        except Exception:
+            for path in list(Path(temp).glob("*.log")) + list(Path(temp).glob("logs/FFmpeg*")):
+                print(path.name, path.read_text(errors="replace")[-3500 if path.name == "server.log" else -500:])
+            raise
