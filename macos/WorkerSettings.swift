@@ -38,7 +38,7 @@ struct WorkerSettings: View {
                         LabeledContent("Maximum streams", value: String(draft.limit))
                     }
                 } footer: {
-                    Text("Use this Mac’s private IP for a remote server. 127.0.0.1 accepts connections from this Mac only.")
+                    Text("0.0.0.0 listens on all IPv4 interfaces. Enter a specific local IP to listen only on that address, or 127.0.0.1 for this Mac only.")
                 }
                 Section {
                     if ReleaseUpdates.Kind.ffmpeg.supported {

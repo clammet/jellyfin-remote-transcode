@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 struct Configuration: Codable, Equatable {
-    var host = "127.0.0.1"
+    var host = "0.0.0.0"
     var port = "9876"
     var limit = 4
     var ffmpeg = ""

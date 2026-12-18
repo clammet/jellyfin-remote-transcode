@@ -52,8 +52,9 @@ To build locally on macOS 14 or later, install Rust and the Xcode command line t
 
 1. Move the app to Applications and open it. If macOS says Apple could not verify the app, click **Done**. Only if you trust the download, go to **System Settings → Privacy & Security**, click **Open Anyway** for Remote Transcode and confirm ([Apple's instructions](https://support.apple.com/en-us/102445)). Once the app opens, click the Wi-Fi symbol inside two circular arrows in the menu bar and choose **Settings**.
 2. Paste an existing key or click **Generate Key** and **Copy Key**. The app saves the key in plain text in local preferences. Paste the copied value into **JRT key** in the Jellyfin plugin settings.
-3. For a remote Jellyfin server, replace `127.0.0.1` with the Mac’s private IP address. Use the same address and port in the plugin. Choose a stream limit. On Apple silicon, check **Automatically update Jellyfin FFmpeg** to download and use Jellyfin’s latest `macarm64` build. You can also use the detected Homebrew FFmpeg or click **Choose** for a custom executable.
-4. Click **Save & Start**. The worker starts whenever the app opens. Enable **Open at Login** in the menu bar to start it when you sign in to macOS. If macOS requests approval, follow the link to Login Items in System Settings.
+3. **Listen address** defaults to `0.0.0.0` (all IPv4 interfaces). To restrict the worker to one address, enter a local IPv4 or IPv6 address. Use `127.0.0.1` for this Mac only. In the Jellyfin plugin on a remote server, enter the Mac’s reachable private IP address and the worker’s port. Restrict access to that port to the Jellyfin server.
+4. Choose a stream limit. On Apple silicon, check **Automatically update Jellyfin FFmpeg** to download and use Jellyfin’s latest `macarm64` build. You can also use the detected Homebrew FFmpeg or click **Choose** for a custom executable.
+5. Click **Save & Start**. The worker starts whenever the app opens. Enable **Open at Login** in the menu bar to start it when you sign in to macOS. If macOS requests approval, follow the link to Login Items in System Settings.
 
 The menu bar icon is dim when the worker is off. The Wi-Fi symbol fills in during active jobs. A warning triangle indicates an error.
 
