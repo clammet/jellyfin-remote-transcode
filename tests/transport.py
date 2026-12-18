@@ -165,7 +165,32 @@ def run(folder):
                     decode("claimed23.ts")
                     assert worker_log.read_text().count("FFmpeg running") == 4
 
-        with bridge(fast, "cancel", options=["-re"]) as cancel:
+        # Full predictions publish only after success, under a private prefix.
+        limits = ["--cache", "1000", "2", "1440"]
+        with bridge(slow, "staged", options=limits, mode="predict") as future:
+            original = (folder / "staged0.ts").stat().st_ino
+            assert future.wait(10) == 0
+            assert (folder / "staged0.ts").stat().st_ino == original
+        wait_streams(0)
+        with bridge(slow, "tomorrow", options=limits) as replay:
+            assert replay.wait(5) == 0
+            decode("tomorrow23.ts")
+        assert worker_log.read_text().count("FFmpeg running") == 5
+
+        with stall_upload(port, fast.stat().st_size // 2) as (host, held, release):
+            with bridge(fast, "later", host, options=limits, mode="predict") as future:
+                assert held.wait(5)
+                wait_streams(1, lambda s: s["prediction"] and s["segments"] >= 2)
+                with bridge(fast, "now", options=limits) as playback:
+                    until(lambda: (folder / "now0.ts").exists(), 5)
+                    release.set()
+                    assert future.wait(10) == 0 and playback.wait(10) == 0
+                    decode("now23.ts")
+        assert worker_log.read_text().count("FFmpeg running") == 6
+        assert len(list((folder / ".jrt-cache").iterdir())) == 2
+
+        cached = ["--cache", "1000", "2", "15", "-re", "-copyts"]
+        with bridge(fast, "cancel", options=cached) as cancel:
             until(lambda: (folder / "cancel0.ts").exists(), 8)
             stream, = wait_streams(1, lambda s: (s["elapsed"] or 0) > 0)
             assert stream["duration"] == 24 and stream["elapsed"] < 24 and stream["upload"] == 100
@@ -179,6 +204,23 @@ def run(folder):
             cancel.stdin.flush()
             assert cancel.wait(3) == 0
         until(lambda: not list(scratch.iterdir()), 5)
+        wait_streams(0)
+        # Stopping playback deletes Jellyfin's prefix. Replay the published
+        # range in a new session without uploading or starting another encoder.
+        original = (folder / "cancel0.ts").read_bytes()
+        for segment in folder.glob("cancel*.ts"):
+            segment.unlink()
+        before = worker_log.read_text().count("FFmpeg running")
+        with bridge(fast, "replay", options=cached) as replay:
+            assert replay.wait(3) == 0
+            assert (folder / "replay0.ts").read_bytes() == original
+            assert not (folder / "replay23.ts").exists()
+        assert worker_log.read_text().count("FFmpeg running") == before
+        with bridge(fast, "changed", options=[*cached, "-ss", "00:00:02.000"]) as changed:
+            wait_streams(1, lambda s: s["encoding"])
+            changed.stdin.write(b"q")
+            changed.stdin.flush()
+            assert changed.wait(3) == 0
         wait_streams(0)
         assert env["JRT_KEY"] not in status.read_text() and fast.name not in status.read_text()
         with bridge(fast, "shutdown", options=["-re"]) as shutdown:

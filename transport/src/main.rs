@@ -1,4 +1,5 @@
 mod bridge;
+mod cache;
 mod job;
 mod status;
 mod wire;
@@ -13,6 +14,12 @@ async fn main() -> Result<()> {
     let Some(addr) = args.next() else {
         bail!("usage: jrt serve HOST:PORT [MAX_JOBS]  (requires JRT_KEY, optional JRT_FFMPEG)");
     };
+    if mode == "prune" {
+        let gib = args.next().context("missing cache size")?.parse()?;
+        let minutes = args.next().context("missing cache retention")?.parse()?;
+        anyhow::ensure!(gib > 0 && minutes > 0, "invalid cache limits");
+        return cache::Cache::prune(&addr, gib, minutes);
+    }
     let managed = mode == "managed";
     let secret = if managed {
         // The app holds this private pipe open for the worker's lifetime.

@@ -79,9 +79,21 @@ Use a private network and restrict the listening port to the Jellyfin machine. E
 
 - The plugin decorates Jellyfin's stock `ITranscodeManager` and injects a routed `IMediaEncoder` into the manager and `EncodingHelper`. Leave Jellyfin's local FFmpeg and ffprobe installed for startup checks, library scans and extraction. Avoid other plugins that replace the transcode manager.
 - Each bridge sends one file and Jellyfin's encoding arguments over an independent connection. The worker uses private per-job directories, fixed output names and a bounded number of FFmpeg processes. The bridge forwards FFmpeg diagnostics and Jellyfin's pause, resume and stop commands.
-- The worker writes a temporary copy as bytes arrive. For streamable inputs it simultaneously feeds the growing copy to FFmpeg. For MP4 and MOV the bridge checks whether the initialization box precedes media data. Tail-indexed MP4, seeks and conservative cases such as AVI and MXF wait for the full file. A failed pipe gets one seekable retry on the same worker with the same encoder before any media is published. A new seek job can require another full upload.
+- The worker writes a temporary copy as bytes arrive. For streamable inputs it simultaneously feeds the growing copy to FFmpeg. For MP4 and MOV the bridge checks whether the initialization box precedes media data. Tail-indexed MP4, seeks and conservative cases such as AVI and MXF wait for the full file. A failed pipe gets one seekable retry on the same worker with the same encoder before any media is published. A seek outside the cached range can require another full upload.
 - Completed MPEG-TS or fragmented MP4 segments, including the fMP4 initialization segment, return to Jellyfin as soon as they are ready. The bridge atomically renames each file to Jellyfin's requested cache path and restores native names in the final VOD playlist. The client keeps using the normal Jellyfin HLS endpoints.
 - Remote mode accepts single-file VOD HLS requests. Transcodes for live streams, progressive output, disc sources, external audio, subtitle burn-in and complex filter graphs are rejected. A client that needs one of these modes may report a playback error.
+
+### Replay and resume
+
+In **Dashboard → Plugins → Remote Transcode**, **Enable transcode reuse** defaults to on. Set **Maximum cache size (GiB)** and **Retention after transcoding (minutes)** to positive whole numbers. The defaults are 4 GiB and 1,440 minutes (24 hours). Retention starts when encoding finishes or stops, even if playback continues. Changes apply to new jobs. Disabling reuse bypasses cached segments and stops new entries.
+
+The bridge stores segments under `.jrt-cache` in Jellyfin's transcode directory. It uses hard links, so Jellyfin can delete the original session files without making another copy of the data. The bridge checks expiration and size on cache access. **Clean Remote Transcode cache** runs hourly by default and only cleans the plugin's cache. The oldest entries are evicted first. A single job larger than the limit is skipped.
+
+For retention beyond 24 hours, review the triggers for **Dashboard → Scheduled Tasks → Clean Transcode Directory**. That Jellyfin task can remove files older than a day and also cleans unrelated transcode files. Jellyfin can still clear the directory on startup regardless of those triggers. Caching is best effort and requires a filesystem that supports hard links.
+
+A new session can reuse segments with the same worker, key, source fingerprint and encoding profile. For fixed-length video transcodes with preserved timestamps, a resume can start inside an existing range. Stopping early retains completed MPEG-TS segments. Jellyfin starts a new job when it reaches an uncached segment. Fragmented MP4 requires a finished job so its initialization segment stays paired with the media. Look for `Reusing cached segments` in Jellyfin's FFmpeg log.
+
+For local MKV files, the plugin checks the video track's duration with Jellyfin's ffprobe when building a dynamic playlist. This avoids requesting nonexistent segments when another track outlasts the video. If the duration is missing or ambiguous, Jellyfin's original playlist is used.
 
 ### Subtitles and fonts
 
@@ -105,9 +117,11 @@ On Apple silicon, Homebrew FFmpeg 9.1 passed the H.264 VideoToolbox HLS test wit
 
 During the last 90 seconds of an eligible HLS video, the plugin uses the next item in the client's reported queue. If there is no next queue entry, it checks Jellyfin's episode order for the current user. It requires playback progress, a play-session ID, a known duration, access to the next video and transcoding permissions.
 
-The worker starts a speculative job using the current encoding profile at segment zero. It suspends the encoder once it sees two complete segments, enough for Jellyfin's look-ahead check. A matching request takes over the same job, even during upload. The file path fingerprint, modification time, length and normalized FFmpeg arguments must match. Different quality, track selection or a seek can cause a miss.
+The plugin checks for cached segments first. Otherwise the worker starts a speculative job at segment zero. The plugin uses Jellyfin's bitrate calculation for the next video and follows the next audio track's bitrate when the current request follows the source audio rate. A matching request takes over the same job, even during upload. The file path fingerprint, modification time, length and normalized FFmpeg arguments must match. Different quality, track selection or a seek can cause a miss. A successful handoff logs `Using predicted transcode` in Jellyfin’s FFmpeg log.
 
-Unclaimed predictions expire after three minutes. At least one worker slot is reserved from predictions, so set the job limit to at least two to use this feature. Prediction can transfer an entire file that the user never plays. Disabling the toggle prevents new predictions and lets existing work finish or expire.
+With reuse enabled, an updated worker encodes the whole next video and sends it to the server cache. A finished prediction releases its slot and follows the same size and retention settings as playback. Allow temporary space for the input and encoded video on the worker and for the incoming video on the server. With reuse off or an older worker, the encoder pauses after two segments and unclaimed predictions expire after three minutes.
+
+At least one worker slot is reserved from predictions, so set the job limit to at least two to use this feature. Prediction can transfer an entire file that the user never plays. Disabling the toggle prevents new predictions and lets existing work finish or expire.
 
 ## Publishing
 

@@ -108,7 +108,8 @@ def run(folder):
     for name, flags in [("Aurora", ["-movflags", "+faststart"]), ("Borealis", [])]:
         subprocess.run([FFMPEG, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
                         "-f", "lavfi", "-i", "sine", "-t", "12", "-c:v", "libx264", "-preset", "ultrafast",
-                        "-c:a", "aac", *flags, media / f"{name}.mp4"], check=True)
+                        "-crf", "23" if flags else "32", "-c:a", "aac", "-b:a", "96k" if flags else "72k",
+                        *flags, media / f"{name}.mp4"], check=True)
     env = dict(os.environ, JRT_TEST_REAL_FFMPEG=str(FFMPEG),
                JRT_SUBTITLE_FFMPEG=str(record_ffmpeg(folder, "subtitles")))
     env.pop("JRT_KEY", None)
@@ -153,11 +154,14 @@ def run(folder):
         return [v["Id"] for v in videos(kind)]
 
     def segment(item, session, ext="ts", index=0, **options):
-        return api(f"Videos/{item}/hls1/main/{index}.{ext}", MediaSourceId=item,
+        path = "main.m3u8" if index is None else f"hls1/main/{index}.{ext}"
+        if index is not None:
+            options.update(RuntimeTicks=max(0, index)*30000000, ActualSegmentLengthTicks=30000000)
+        return api(f"Videos/{item}/{path}", MediaSourceId=item,
                    PlaySessionId=session, DeviceId="jrt", SegmentContainer=ext, SegmentLength=3,
                    MaxWidth=256 if VIDEOTOOLBOX else 320,
-                   RuntimeTicks=max(0, index)*30000000, ActualSegmentLengthTicks=30000000,
-                   VideoCodec="h264", AudioCodec="aac", VideoBitRate=450000, AudioBitRate=96000,
+                   VideoCodec="h264", AudioCodec="aac", VideoBitRate=options.pop("VideoBitRate", 450000),
+                   AudioBitRate=options.pop("AudioBitRate", 96000),
                    AllowVideoStreamCopy=False, AllowAudioStreamCopy=False, EnableAutoStreamCopy=False, **options)
 
     def decode(data):
@@ -209,6 +213,8 @@ def run(folder):
         settings = api(CONFIG)
         assert not settings["Enabled"] and not settings["HasSavedKey"] and not settings["HasEnvironmentKey"]
         assert settings["SubtitleFFmpegAvailable"] and not settings["UseSubtitleFFmpeg"]
+        assert settings["EnableTranscodeReuse"] and settings["MaxCacheSizeGiB"] == 4
+        assert settings["CacheRetentionMinutes"] == 1440
         image = api(f"{PLUGIN}/{settings['PluginVersion']}/Image")
         if repository:
             assert image.startswith(b"\x89PNG")
@@ -221,7 +227,8 @@ def run(folder):
         key_file, = plugins.glob("configurations/*.key")
         assert key_file.stat().st_mode & 0o077 == 0
         assert all(key not in path.read_text() for path in key_file.parent.glob("*.xml"))
-        settings.update(Enabled=True, Worker=endpoint, PredictiveTranscode=True)
+        settings.update(Enabled=True, Worker=endpoint, PredictiveTranscode=True,
+                        MaxCacheSizeGiB=2, CacheRetentionMinutes=2160)
         api(CONFIG, settings)
         if VIDEOTOOLBOX:
             select_hardware("videotoolbox")
@@ -234,12 +241,30 @@ def run(folder):
         api("Sessions/Playing", playing)
         api("Sessions/Playing/Progress", dict(playing, PositionTicks=80000000))
         until(lambda: "FFmpeg running (file)" in worker_log.read_text(), 10)
+        api("Sessions/Playing/Stopped", dict(playing, PositionTicks=80000000))
         decode(segment(second, secrets.token_hex(16)))
         assert worker_log.read_text().count("FFmpeg running") == 2, "prediction was not reused"
         session = secrets.token_hex(16)
         init = segment(first, session, "mp4", -1)
         decode(init + segment(first, session, "mp4"))
         assert worker_log.read_text().count("FFmpeg running") == 3
+        until(lambda: len(list((folder / "cache").glob("transcodes/.jrt-cache/*"))) == 3, 5)
+        # A previous evening's segments survive the configured overnight window.
+        evening = time.time() - 16 * 3600
+        for entry in (folder / "cache/transcodes/.jrt-cache").iterdir():
+            os.utime(entry, (evening, evening))
+        decode(segment(first, secrets.token_hex(16), index=2))
+        replay = secrets.token_hex(16)
+        decode(segment(first, replay, "mp4", -1) + segment(first, replay, "mp4"))
+        assert worker_log.read_text().count("FFmpeg running") == 3, "replay or resume started a new encode"
+        # Run the plugin's own maintenance without another playback request.
+        cleanup, = [t for t in api("ScheduledTasks") if t["Key"] == "RemoteTranscodeCacheCleanup"]
+        cache = folder / "cache/transcodes/.jrt-cache"
+        expired = time.time() - 40 * 3600
+        for entry in cache.iterdir():
+            os.utime(entry, (expired, expired))
+        api(f"ScheduledTasks/Running/{cleanup['Id']}", {})
+        until(lambda: not list(cache.iterdir()), 5)
         assert not local.exists(), "a remote request ran FFmpeg on the server"
         assert key not in (folder / "server.log").read_text()
         assert all(key not in path.read_text() for path in (folder / "logs").glob("FFmpeg*"))
@@ -274,6 +299,7 @@ def run(folder):
         instance = server_stack.enter_context(process(server, folder / "server.log", dict(env, JRT_KEY=key)))
         until(started, 60)
         settings = api(CONFIG)
+        assert settings["MaxCacheSizeGiB"] == 2 and settings["CacheRetentionMinutes"] == 2160
         assert settings["HasSavedKey"] and settings["HasEnvironmentKey"]
         api(CONFIG, dict(settings, ClearJrtKey=True))
         assert not api(CONFIG)["HasSavedKey"] and not key_file.exists()
@@ -287,7 +313,7 @@ def run(folder):
 
         # Give a separate episode two text tracks and an identifiable font attachment.
         subtitle = folder / "dialogue.srt"
-        subtitle.write_text("1\n00:00:01,000 --> 00:00:03,000\nEmbedded dialogue\n")
+        subtitle.write_text("1\n00:00:01,000 --> 00:00:03,000\nEmbedded dialogue\n\n2\n00:00:16,000 --> 00:00:20,000\nLate cue\n")
         font = folder / "sample.ttf"
         font.write_bytes(secrets.token_bytes(256))
         subprocess.run([FFMPEG, "-loglevel", "error", "-i", media / "Aurora.mp4", "-i", subtitle,
@@ -295,6 +321,10 @@ def run(folder):
                         "-attach", font, "-metadata:s:t", "mimetype=application/x-truetype-font",
                         season / "Test Series S01E03.mkv"], check=True)
         first, second, third = add_library("Shows", "tvshows", shows, "Episode", count=3)
+        # The container outlasts the only video by eight seconds. Every
+        # advertised segment must be backed by a video keyframe.
+        playlist = segment(third, secrets.token_hex(16), index=None).decode()
+        assert len([s for s in playlist.splitlines() if s.startswith("hls1/main/")]) == 4, playlist
         source = f"Videos/{third}/{third}"
         extraction_log = folder / "subtitles/calls.jsonl"
         with expect_failure({404}):
@@ -309,18 +339,35 @@ def run(folder):
         decode(segment(third, secrets.token_hex(16), SubtitleStreamIndex=2, SubtitleMethod="External"))
         assert worker_log.read_text().count("FFmpeg running") == 4
 
+        # Simulate a client whose audio rate tracks each file and whose
+        # video cap lets Jellyfin compute different per-source video rates.
+        def source_rates(item):
+            streams = api(f"Items/{item}/PlaybackInfo")["MediaSources"][0]["MediaStreams"]
+            return dict(VideoBitRate=20000000, AudioBitRate=streams[1]["BitRate"])
+
+        current, following = source_rates(first), source_rates(second)
+        assert current != following
         session = secrets.token_hex(16)
-        decode(segment(first, session))
+        decode(segment(first, session, **current))
         playing = dict(ItemId=first, MediaSourceId=first, PlaySessionId=session, PlayMethod="Transcode",
                        PositionTicks=0, CanSeek=True)
         api("Sessions/Playing", playing)
         api("Sessions/Playing/Progress", dict(playing, PositionTicks=80000000))
         until(lambda: worker_log.read_text().count("FFmpeg running") == 6, 10)
-        decode(segment(second, secrets.token_hex(16)))
-        assert worker_log.read_text().count("FFmpeg running") == 6
+        # Let prediction finish unclaimed, then simulate returning the next day.
+        until(lambda: len(list(cache.glob("*/complete"))) == 3, 10)
+        for entry in cache.iterdir():
+            os.utime(entry, (evening, evening))
+        decode(segment(second, secrets.token_hex(16), index=3, **following))
+        calls = worker_calls()
+        assert len(calls) == 6, (calls[-2:], [p.name for p in cache.iterdir()])
+        rate = "-b:v" if VIDEOTOOLBOX else "-maxrate"
+        assert len({args[args.index(rate) + 1] for args in calls[-2:]}) == 2
+        api(CONFIG, dict(api(CONFIG), EnableTranscodeReuse=False))
+        decode(segment(first, secrets.token_hex(16), **current))
+        calls = worker_calls()
+        assert len(calls) == 7, "disabled reuse still served cached segments"
         if VIDEOTOOLBOX:
-            calls = worker_calls()
-            assert len(calls) == 6
             for args in calls:
                 assert args[args.index("-codec:v:0") + 1] == "h264_videotoolbox", args
                 assert args[args.index("-hwaccel") + 1] == "videotoolbox", args

@@ -39,7 +39,22 @@
                     <input is="emby-checkbox" type="checkbox" id="jrtPredict">
                     <span>Predictive transcode</span>
                 </label>
-                <p class="fieldDescription">During the final 90 seconds, prepare the next queued video or episode using a spare worker slot. This can transfer the whole next file.</p>
+                <p class="fieldDescription">During the final 90 seconds, prepare the next queued video or episode using a spare worker slot. With reuse enabled, the worker transcodes the entire video and caches it on the server, even if you never play it. Without reuse, the worker prepares two segments and waits up to three minutes for playback.</p>
+                <h2>Replay and resume</h2>
+                <label class="checkboxContainer">
+                    <input is="emby-checkbox" type="checkbox" id="jrtReuse">
+                    <span>Enable transcode reuse</span>
+                </label>
+                <p class="fieldDescription">Keep completed segments on the Jellyfin server for matching playback requests. Changes apply to new jobs.</p>
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="jrtCacheSize" label="Maximum cache size (GiB)" min="1" max="2147483647" step="1" required>
+                    <div class="fieldDescription">Older entries are removed first. A single transcode larger than this limit is skipped.</div>
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="jrtRetention" label="Retention after transcoding (minutes)" min="1" max="2147483647" step="1" required>
+                    <div class="fieldDescription">Starts when encoding finishes or stops, even if playback continues. Applies to completed predictions too. The plugin checks limits on cache access and hourly.</div>
+                    <div class="fieldDescription">For retention beyond 24 hours, you may need to adjust the triggers under Dashboard → Scheduled Tasks → Clean Transcode Directory. Jellyfin can still clear the directory on restart.</div>
+                </div>
                 <button is="emby-button" type="submit" class="raised button-submit block"><span>Save</span></button>
             </form>
         </div>
@@ -53,6 +68,13 @@
         const key = page.querySelector('#jrtKey');
         const clear = page.querySelector('#jrtClear');
         const predict = page.querySelector('#jrtPredict');
+        const reuse = page.querySelector('#jrtReuse');
+        const cacheSize = page.querySelector('#jrtCacheSize');
+        const retention = page.querySelector('#jrtRetention');
+        function updateCacheFields() {
+            cacheSize.disabled = retention.disabled = !reuse.checked;
+        }
+        reuse.addEventListener('change', updateCacheFields);
         const subtitleFFmpeg = page.querySelector('#jrtSubtitleFFmpeg');
         let savedKey, environmentKey;
         function updateKeyField() {
@@ -76,6 +98,10 @@
             enabled.checked = config.Enabled;
             worker.value = config.Worker;
             predict.checked = config.PredictiveTranscode;
+            reuse.checked = config.EnableTranscodeReuse;
+            cacheSize.value = config.MaxCacheSizeGiB;
+            retention.value = config.CacheRetentionMinutes;
+            updateCacheFields();
             page.querySelector('#jrtSubtitleOptions').hidden = !config.SubtitleFFmpegAvailable;
             subtitleFFmpeg.checked = config.UseSubtitleFFmpeg;
             savedKey = config.HasSavedKey;
@@ -107,7 +133,10 @@
                     JrtKey: clear.checked ? '' : key.value,
                     ClearJrtKey: clear.checked,
                     UseSubtitleFFmpeg: subtitleFFmpeg.checked,
-                    PredictiveTranscode: predict.checked
+                    PredictiveTranscode: predict.checked,
+                    EnableTranscodeReuse: reuse.checked,
+                    MaxCacheSizeGiB: cacheSize.valueAsNumber || 4,
+                    CacheRetentionMinutes: retention.valueAsNumber || 1440
                 });
                 key.value = '';
                 loadSettings(await ApiClient.getPluginConfiguration(id));

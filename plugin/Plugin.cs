@@ -21,6 +21,9 @@ public sealed class Configuration : BasePluginConfiguration
     [XmlIgnore]
     public bool SubtitleFFmpegAvailable => File.Exists(Plugin.SubtitleFFmpeg);
     public bool PredictiveTranscode { get; set; }
+    public bool EnableTranscodeReuse { get; set; } = true;
+    public int MaxCacheSizeGiB { get; set; } = 4;
+    public int CacheRetentionMinutes { get; set; } = 1440;
     public string Worker { get; set; } = "127.0.0.1:9876";
 
     // Only accept the secret on update. Never serialize it into XML or return it to the client.
@@ -38,7 +41,15 @@ public sealed class Configuration : BasePluginConfiguration
     internal static bool ValidKey(string? key) => key is { Length: 64 } && key.All(Uri.IsHexDigit);
 
     // Jellyfin logs the whole command and owns the playback process environment.
-    internal string BridgeArguments => HasSavedKey
+    internal string BridgeArguments(int? segmentMs)
+    {
+        var cache = EnableTranscodeReuse && segmentMs is >= 0 && MaxCacheSizeGiB > 0 && CacheRetentionMinutes > 0
+            ? FormattableString.Invariant($" --cache {segmentMs} {MaxCacheSizeGiB} {CacheRetentionMinutes}")
+            : string.Empty;
+        return EndpointArguments + cache;
+    }
+
+    private string EndpointArguments => HasSavedKey
         ? $"{Worker} --key-file \"{Plugin.Instance!.KeyPath.EscapeProcessArgument()}\""
         : Worker;
 
@@ -69,6 +80,11 @@ public sealed class Plugin : BasePlugin<Configuration>, IHasWebPages, IHasEmbedd
     public override void UpdateConfiguration(BasePluginConfiguration configuration)
     {
         var config = (Configuration)configuration;
+        if (config.MaxCacheSizeGiB < 1 || config.CacheRetentionMinutes < 1)
+        {
+            throw new ArgumentException("Cache size and retention must be positive whole numbers.");
+        }
+
         var key = config.JrtKey?.Trim();
         if (!string.IsNullOrEmpty(key))
         {
@@ -176,7 +192,12 @@ public sealed class ServiceRegistrator : IPluginServiceRegistrator
         services.Replace(ServiceDescriptor.Singleton<EncodingHelper>(provider =>
             ActivatorUtilities.CreateInstance<EncodingHelper>(provider, provider.GetRequiredService<RoutedEncoder>())));
         services.AddSingleton<QueueCapture>();
-        services.Configure<MvcOptions>(options => options.Filters.AddService<QueueCapture>());
+        services.AddSingleton<VideoPlaylist>();
+        services.Configure<MvcOptions>(options =>
+        {
+            options.Filters.AddService<QueueCapture>();
+            options.Filters.AddService<VideoPlaylist>();
+        });
         services.AddSingleton<PredictionService>();
         // Preserve the original manager's lifetime and ownership. If another
         // plugin got here first, never hand it a job while remote mode is on.

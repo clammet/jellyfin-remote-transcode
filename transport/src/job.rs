@@ -22,6 +22,8 @@ pub struct Job {
 pub struct Request {
     pub job: Job,
     pub predict: bool,
+    #[serde(default)]
+    pub prefetch: bool,
 }
 
 fn value_index(args: &[String], flag: &str) -> Result<usize> {
@@ -81,6 +83,42 @@ impl Job {
         };
         job.validate()?;
         Ok((job, file, prefix.to_string()))
+    }
+
+    pub fn timestamp(ms: u64) -> String {
+        format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            ms / 3600000,
+            ms / 60000 % 60,
+            ms / 1000 % 60,
+            ms % 1000
+        )
+    }
+
+    // Only collapse seeks that address the same point on Jellyfin's VOD
+    // timeline. Arbitrary -ss offsets and remux jobs keep their exact identity.
+    pub fn cache_profile(&self, segment_ms: u64) -> Self {
+        let mut profile = self.clone();
+        if segment_ms == 0 || !profile.args.iter().any(|a| a == "-copyts") {
+            return profile;
+        }
+        if let Ok(i) = value_index(&profile.args, "-ss") {
+            let Some(ms) = segment_ms.checked_mul(self.first as u64) else {
+                return profile;
+            };
+            let offset = Self::timestamp(ms);
+            if profile.args[i] != offset {
+                return profile;
+            }
+            profile.args.drain(i - 1..=i);
+        } else if self.first != 0 {
+            return profile;
+        }
+        let start = value_index(&profile.args, "-start_number").unwrap();
+        profile.args[start] = "0".into();
+        profile.first = 0;
+        profile.stream = false;
+        profile
     }
 
     pub fn ext(&self) -> &'static str {

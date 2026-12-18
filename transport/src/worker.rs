@@ -106,8 +106,13 @@ async fn serve(worker: &Worker, sock: TcpStream, key: &[u8; 32]) -> Result<()> {
     let (mut tx, mut rx) = connect(sock, key, false).await?;
     let (kind, header) = timeout(Duration::from_secs(10), rx.recv()).await??;
     ensure!(kind == REQUEST, "expected request");
-    let Request { job, predict } = serde_json::from_slice(&header)?;
+    let Request {
+        job,
+        predict,
+        prefetch,
+    } = serde_json::from_slice(&header)?;
     job.validate()?;
+    ensure!(!prefetch || predict, "invalid prefetch request");
     if !predict {
         let claim = worker.claims.lock().unwrap().remove(&job);
         if let Some(claim) = claim {
@@ -138,38 +143,54 @@ async fn serve(worker: &Worker, sock: TcpStream, key: &[u8; 32]) -> Result<()> {
     let (pause, paused) = watch::channel(false);
     let (output, ready) = oneshot::channel();
     let (claim, wait) = oneshot::channel();
-    let mut original = None;
+    let (release, released) = oneshot::channel();
+    let mut speculative = None;
     let mut adoption = None;
+    tx.send(UPLOAD, &[]).await?;
     if predict {
         {
             let mut claims = worker.claims.lock().unwrap();
             ensure!(!claims.contains_key(&job), "already predicted");
             claims.insert(job.clone(), claim);
         }
-        original = Some(tx);
+        if prefetch {
+            speculative = Some((tx, release, &worker.claims));
+        } else {
+            release.send(tx).ok();
+        }
         adoption = Some((wait, output));
     } else {
-        tx.send(UPLOAD, &[]).await?;
         output.send(tx).ok();
     }
 
-    // The predictive connection keeps uploading even after a player claims
-    // the job. Only the player gets segments and controls the running encoder.
+    // A player can take over before upload finishes. Keep the prediction's
+    // input connection alive until both upload and handoff have completed.
     let input = async {
-        if let Some(mut tx) = original {
-            tx.send(UPLOAD, &[]).await?;
-            receive(&mut rx, file, job.size, progress, &pause, &activity).await?;
-            tx.send(DONE, &[]).await?;
+        receive(&mut rx, file, job.size, progress, &pause, &activity).await?;
+        if predict {
+            let mut tx = released.await?;
+            tx.send(if prefetch { CLAIMED } else { DONE }, &[]).await?;
             std::future::pending::<Result<()>>().await
         } else {
-            receive(&mut rx, file, job.size, progress, &pause, &activity).await?;
             controls(&mut rx, &pause).await
         }
     };
-    let encoding = encode(&job, dir.path(), received, paused, ready, &activity);
+    let encoding = encode(
+        &job,
+        dir.path(),
+        received,
+        paused,
+        ready,
+        speculative,
+        &activity,
+    );
     let result = if let Some((wait, output)) = adoption {
         let adopt = async {
-            let (mut tx, mut rx) = timeout(Duration::from_secs(180), wait).await??;
+            let (mut tx, mut rx) = if prefetch {
+                wait.await?
+            } else {
+                timeout(Duration::from_secs(180), wait).await??
+            };
             drop(prediction);
             tx.send(CLAIMED, &[]).await?;
             activity.update(|s| {
@@ -253,17 +274,21 @@ async fn receive(
     Ok(())
 }
 
+type Speculative<'a> = (Tx, oneshot::Sender<Tx>, &'a Claims);
+
 async fn encode(
     job: &Job,
     dir: &Path,
     mut received: watch::Receiver<u64>,
     paused: watch::Receiver<bool>,
     ready: oneshot::Receiver<Tx>,
+    speculative: Option<Speculative<'_>>,
     activity: &Activity<'_>,
 ) -> Result<()> {
     let mut out = Output {
         activity,
         ready,
+        speculative,
         tx: None,
         paused,
         next: job.first,
@@ -303,6 +328,7 @@ async fn encode(
 struct Output<'a> {
     activity: &'a Activity<'a>,
     ready: oneshot::Receiver<Tx>,
+    speculative: Option<Speculative<'a>>,
     tx: Option<Tx>,
     paused: watch::Receiver<bool>,
     next: i32,
@@ -382,7 +408,17 @@ async fn monitor(job: &Job, dir: &Path, child: &mut Child, out: &mut Output<'_>)
     let mut stopped = false;
     loop {
         tokio::select! {
-            tx = &mut out.ready, if out.tx.is_none() => out.tx = Some(tx?),
+            tx = &mut out.ready, if out.tx.is_none() => {
+                out.tx = Some(tx?);
+                if let Some((prediction, release, _)) = out.speculative.take() {
+                    // Replay already sent segments to the new owner. Only the
+                    // player's bridge publishes the final cache entry.
+                    release.send(prediction).ok();
+                    out.next = job.first;
+                    out.init = job.mp4;
+                    out.activity.update(|s| s.segments = 0);
+                }
+            },
             read = stderr.read(&mut buf), if logs => {
                 let n = read?;
                 logs = n != 0;
@@ -397,12 +433,12 @@ async fn monitor(job: &Job, dir: &Path, child: &mut Child, out: &mut Output<'_>)
             _ = tick.tick() => {}
         }
         let status = child.try_wait()?;
-        // FFmpeg renames the completed temporary file into place. Keep two
-        // segments for Jellyfin's look-ahead check, then suspend unclaimed work.
+        // Only warm-up predictions pause after Jellyfin's two-segment look-ahead.
         let warm = dir
             .join(format!("jrt{}.{}", job.first + 1, job.ext()))
             .exists();
-        let suspend = *out.paused.borrow() || (out.tx.is_none() && warm);
+        let suspend =
+            *out.paused.borrow() || (out.tx.is_none() && out.speculative.is_none() && warm);
         if suspend != stopped && status.is_none() {
             let pid = Pid::from_raw(child.id().context("missing FFmpeg pid")? as i32);
             kill(
@@ -416,7 +452,13 @@ async fn monitor(job: &Job, dir: &Path, child: &mut Child, out: &mut Output<'_>)
             stopped = suspend;
             out.activity.update(|s| s.paused = stopped);
         }
-        let Some(tx) = &mut out.tx else {
+        let claims = out.speculative.as_ref().map(|(_, _, claims)| *claims);
+        let speculative = claims.is_some();
+        let Some(tx) = out
+            .tx
+            .as_mut()
+            .or_else(|| out.speculative.as_mut().map(|(tx, _, _)| tx))
+        else {
             if let Some(status) = status {
                 ensure!(status.success(), "prediction failed: {status}");
                 if !stopped {
@@ -428,18 +470,29 @@ async fn monitor(job: &Job, dir: &Path, child: &mut Child, out: &mut Output<'_>)
         };
         while dir.join(format!("jrt{}.{}", out.next, job.ext())).exists() {
             if out.init {
-                segment(tx, dir, job, -1).await?;
+                segment(tx, dir, job, -1, speculative).await?;
                 out.init = false;
             }
-            segment(tx, dir, job, out.next).await?;
+            segment(tx, dir, job, out.next, speculative).await?;
             out.activity.update(|s| s.segments += 1);
             out.next = out.next.checked_add(1).context("segment overflow")?;
+            if speculative && !out.ready.is_empty() {
+                break;
+            }
         }
         if let Some(status) = status {
             ensure!(
                 status.success() && out.next > job.first,
                 "FFmpeg produced no usable transcode ({status})"
             );
+            if let Some(claims) = claims {
+                // A claim may have arrived while sending a batch. If the
+                // player won the race, wait for its output connection.
+                let Some(_unclaimed) = claims.lock().unwrap().remove(job) else {
+                    continue;
+                };
+                return tx.send(DONE, &[]).await;
+            }
             let playlist = tokio::fs::read(dir.join("jrt.m3u8")).await?;
             tx.send(PLAYLIST, &(playlist.len() as u64).to_be_bytes())
                 .await?;
@@ -451,7 +504,7 @@ async fn monitor(job: &Job, dir: &Path, child: &mut Child, out: &mut Output<'_>)
     }
 }
 
-async fn segment(tx: &mut Tx, dir: &Path, job: &Job, index: i32) -> Result<()> {
+async fn segment(tx: &mut Tx, dir: &Path, job: &Job, index: i32, retain: bool) -> Result<()> {
     let path = dir.join(format!("jrt{index}.{}", job.ext()));
     let mut file = File::open(&path).await?;
     let size = file.metadata().await?.len();
@@ -467,6 +520,8 @@ async fn segment(tx: &mut Tx, dir: &Path, job: &Job, index: i32) -> Result<()> {
         }
         tx.send(DATA, &buf[..n]).await?;
     }
-    tokio::fs::remove_file(path).await?;
+    if !retain {
+        tokio::fs::remove_file(path).await?;
+    }
     Ok(())
 }

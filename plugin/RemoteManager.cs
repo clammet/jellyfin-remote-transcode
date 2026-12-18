@@ -56,14 +56,44 @@ internal sealed class RemoteManager(ITranscodeManager native, RoutedEncoder enco
         }
 
         commandLineArguments = PrepareHardware(state, settings.GetEncodingOptions(), commandLineArguments);
-        var args = $"bridge {config.BridgeArguments} {commandLineArguments}";
+        // Only dynamic HLS asks for individual segments. Other jobs wait for
+        // an actual playlist and cannot consume a cached range.
+        int? segmentMs = null;
+        if (state.WaitForPath is not null && state.IsOutputVideo)
+        {
+            // Match DynamicHlsController's fractional frame-rate adjustment.
+            double fps = state.TargetFramerate ?? 0;
+            var ms = state.SegmentLength * 1000;
+            if (EncodingHelper.IsCopyCodec(state.OutputVideoCodec))
+            {
+                ms = 0; // Remux boundaries depend on the source keyframes.
+            }
+            else if (fps > 0 && Math.Abs(fps - Math.Floor(fps + 0.001f)) > 0.001)
+            {
+                ms = (int)Math.Ceiling(ms * (Math.Ceiling(fps) / fps));
+            }
+
+            segmentMs = ms;
+        }
+
+        // Jellyfin clamps FFmpeg seeks in the last five seconds. The requested
+        // segment can still be read from a full encode, but a clamped encode
+        // must never populate the normal timeline.
+        var bridge = config.BridgeArguments(segmentMs);
+        if (config.EnableTranscodeReuse && segmentMs is > 0 && state.RunTimeTicks is > 0
+            && state.Request.CurrentRuntimeTicks > Math.Max(0, state.RunTimeTicks.Value - TimeSpan.FromSeconds(5).Ticks))
+        {
+            bridge += FormattableString.Invariant($" --clamped-seek {state.Request.CurrentRuntimeTicks / TimeSpan.TicksPerMillisecond}");
+        }
+
+        var args = $"bridge {bridge} {commandLineArguments}";
         encoder.Remote.Value = true;
         var job = await native.StartFfMpeg(state, outputPath, args, userId, transcodingJobType,
             cancellationTokenSource, workingDirectory).ConfigureAwait(false);
 
         if (config.PredictiveTranscode && state.IsInputVideo)
         {
-            predictions.Remember(state, userId, commandLineArguments);
+            predictions.Remember(state, userId, commandLineArguments, segmentMs);
         }
 
         return job;

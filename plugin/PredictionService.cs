@@ -10,6 +10,7 @@ using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Controller.Streaming;
+using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Library;
 using MediaBrowser.Model.MediaInfo;
@@ -19,26 +20,29 @@ namespace Jellyfin.Plugin.RemoteTranscode;
 
 internal sealed class PredictionService : IDisposable
 {
-    private sealed record Profile(Guid Item, Guid User, string BeforeInput, string AfterInput, DateTime Created);
+    private sealed record Profile(Guid Item, Guid User, string BeforeInput, string AfterInput, DateTime Created,
+        int? SegmentMs, BaseEncodingJobOptions Request, int? VideoIndex, int? VideoRate, int? AudioIndex);
     private readonly ConcurrentDictionary<string, Profile> _profiles = new();
     private readonly QueueCapture _queue;
     private readonly ISessionManager _sessions;
     private readonly ILibraryManager _library;
     private readonly IUserManager _users;
     private readonly IMediaEncoder _encoder;
+    private readonly EncodingHelper _encoding;
     private readonly ILogger<PredictionService> _log;
     private readonly CancellationTokenSource _shutdown = new();
 
     public PredictionService(ISessionManager sessions, ILibraryManager library, IUserManager users,
-        IMediaEncoder encoder, QueueCapture queue, ILogger<PredictionService> log)
+        IMediaEncoder encoder, EncodingHelper encoding, QueueCapture queue, ILogger<PredictionService> log)
     {
         (_sessions, _library, _users, _encoder, _log) = (sessions, library, users, encoder, log);
+        _encoding = encoding;
         _queue = queue;
         sessions.PlaybackProgress += OnProgress;
         sessions.PlaybackStopped += OnStop;
     }
 
-    public void Remember(StreamState state, Guid user, string arguments)
+    public void Remember(StreamState state, Guid user, string arguments, int? segmentMs)
     {
         if (user == Guid.Empty || state.Request.PlaySessionId is not { Length: > 0 } session)
         {
@@ -64,7 +68,42 @@ internal sealed class PredictionService : IDisposable
             }
         }
 
-        _profiles[session] = new Profile(state.Request.Id, user, before, after, now);
+        var request = new BaseEncodingJobOptions
+        {
+            VideoBitRate = state.Request.VideoBitRate,
+            VideoCodec = state.OutputVideoCodec,
+            Width = state.Request.Width,
+            Height = state.Request.Height
+        };
+        // Some clients follow the source audio rate instead of a fixed target.
+        var audio = state.AudioStream;
+        var audioIndex = audio?.BitRate is > 0 && audio.BitRate == state.OutputAudioBitrate ? audio.Index : (int?)null;
+        _profiles[session] = new Profile(state.Request.Id, user, before, after, now,
+            segmentMs, request, state.VideoStream?.Index, state.OutputVideoBitrate, audioIndex);
+    }
+
+    private string NextOutput(Profile profile, MediaSourceInfo source)
+    {
+        // Recompute source-dependent rates, retaining the client's video cap.
+        // The worker still requires an exact match on every resulting argument.
+        var output = profile.AfterInput;
+        var video = source.MediaStreams.FirstOrDefault(s => s.Type == MediaStreamType.Video && s.Index == profile.VideoIndex);
+        if (video is not null && profile.VideoRate is > 0 && profile.Request.VideoBitRate is > 0)
+        {
+            var rate = _encoding.GetVideoBitrateParamValue(profile.Request, video, profile.Request.VideoCodec);
+            var old = profile.VideoRate.Value;
+            output = output.Replace($" -b:v {old} ", $" -b:v {rate} ", StringComparison.Ordinal)
+                .Replace($" -maxrate {old} ", $" -maxrate {rate} ", StringComparison.Ordinal)
+                .Replace($" -bufsize {old * 2} ", $" -bufsize {rate * 2} ", StringComparison.Ordinal);
+        }
+
+        var audio = source.MediaStreams.FirstOrDefault(s => s.Type == MediaStreamType.Audio && s.Index == profile.AudioIndex);
+        if (audio?.BitRate is > 0)
+        {
+            output = Regex.Replace(output, @" -ab \d+ ", $" -ab {audio.BitRate} ");
+        }
+
+        return output;
     }
 
     private void OnStop(object? sender, PlaybackStopEventArgs e)
@@ -90,7 +129,7 @@ internal sealed class PredictionService : IDisposable
 
         var next = _queue.Next(profile.User, e.PlaySessionId, profile.Item);
         var token = _shutdown.Token;
-        _ = Task.Run(() => PredictAsync(config.BridgeArguments, profile, next, token), token);
+        _ = Task.Run(() => PredictAsync(config.BridgeArguments(profile.SegmentMs), profile, next, token), token);
     }
 
     private async Task PredictAsync(string bridgeArguments, Profile profile, Guid? nextId, CancellationToken token)
@@ -133,7 +172,7 @@ internal sealed class PredictionService : IDisposable
             using var process = new Process
             {
                 StartInfo = new ProcessStartInfo(Plugin.Bridge,
-                    $"predict {bridgeArguments} {profile.BeforeInput}-i {input}{profile.AfterInput}")
+                    $"predict {bridgeArguments} {profile.BeforeInput}-i {input}{NextOutput(profile, source)}")
                 {
                     UseShellExecute = false,
                     RedirectStandardInput = true,
