@@ -38,13 +38,15 @@ internal sealed class RemoteManager(ITranscodeManager native, RoutedEncoder enco
             throw new FfmpegException("Remote Transcode requires a worker endpoint, jrt executable and valid JRT_KEY.");
         }
 
+        // Jellyfin serves these tracks separately from the worker's video.
+        bool separateSubtitles = state.SubtitleDeliveryMethod == SubtitleDeliveryMethod.Hls
+            || (state.SubtitleDeliveryMethod == SubtitleDeliveryMethod.External && state.SubtitleStream?.IsTextSubtitleStream == true);
         bool supported = transcodingJobType == TranscodingJobType.Hls
             && state.InputProtocol == MediaProtocol.File && File.Exists(state.MediaPath)
             && !state.MediaSource.RequiresOpening && !state.MediaSource.RequiresLooping
             && state.VideoType == VideoType.VideoFile
             && state.AudioStream?.IsExternal != true
-            && (state.SubtitleStream is null || (state.SubtitleDeliveryMethod == SubtitleDeliveryMethod.Hls
-                && !state.BaseRequest.AlwaysBurnInSubtitleWhenTranscoding))
+            && (state.SubtitleStream is null || (separateSubtitles && !state.BaseRequest.AlwaysBurnInSubtitleWhenTranscoding))
             && commandLineArguments.Contains(" -hls_playlist_type vod ", StringComparison.Ordinal)
             && !commandLineArguments.Contains(" -filter_complex ", StringComparison.Ordinal);
 

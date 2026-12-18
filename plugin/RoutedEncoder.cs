@@ -9,17 +9,35 @@ using MediaBrowser.Model.MediaInfo;
 
 namespace Jellyfin.Plugin.RemoteTranscode;
 
-internal sealed class RoutedEncoder(IMediaEncoder inner, IHttpContextAccessor context) : IMediaEncoder
+internal sealed class RoutedEncoder(IMediaEncoder inner, IHttpContextAccessor? context) : IMediaEncoder
 {
+    private string? SubtitlePath { get; init; }
+
+    internal static RoutedEncoder ForExtraction(IMediaEncoder inner, string path)
+        => new(inner, null) { SubtitlePath = path };
+
     // Jellyfin checks SupportsEncoder before assembling bitrate, GOP and
     // filter arguments. Only override that check for the dynamic HLS route.
     private bool RemoteVideoRequest => Plugin.Instance?.Configuration.Enabled == true &&
-        context.HttpContext?.GetEndpoint()?.Metadata.GetMetadata<ControllerActionDescriptor>() is
+        context?.HttpContext?.GetEndpoint()?.Metadata.GetMetadata<ControllerActionDescriptor>() is
             { ControllerName: "DynamicHls", ActionName: "GetHlsVideoSegment" };
 
     internal AsyncLocal<bool> Remote { get; } = new();
 
-    public string EncoderPath => Remote.Value ? Plugin.Bridge : inner.EncoderPath;
+    public string EncoderPath
+    {
+        get
+        {
+            if (SubtitlePath is null)
+            {
+                return Remote.Value ? Plugin.Bridge : inner.EncoderPath;
+            }
+
+            return Plugin.Instance?.Configuration is { Enabled: true, UseSubtitleFFmpeg: true }
+                ? SubtitlePath : inner.EncoderPath;
+        }
+    }
+
     public string ProbePath => inner.ProbePath;
     public Version EncoderVersion => inner.EncoderVersion;
     public bool IsPkeyPauseSupported => inner.IsPkeyPauseSupported;

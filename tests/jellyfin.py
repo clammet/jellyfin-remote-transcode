@@ -68,7 +68,9 @@ from pathlib import Path
 args = sys.argv[1:]
 folder = Path(__file__).parent
 ffmpeg = os.environ["JRT_TEST_REAL_FFMPEG"]
-if "-codec:v:0" in args or "-hls_segment_filename" in args:
+if folder.name == "server" and ("-c:s" in args or any(a.startswith("-dump_attachment:") for a in args)):
+    sys.exit(1)  # Simulate a server wrapper that blocks extraction.
+if folder.name == "subtitles" or "-codec:v:0" in args or "-hls_segment_filename" in args:
     with (folder / "calls.jsonl").open("a") as calls:
         print(json.dumps(args), file=calls)
 if folder.name == "server" and os.environ.get("JRT_TEST_VIDEOTOOLBOX") == "1" and set(args).intersection(
@@ -107,7 +109,8 @@ def run(folder):
         subprocess.run([FFMPEG, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
                         "-f", "lavfi", "-i", "sine", "-t", "12", "-c:v", "libx264", "-preset", "ultrafast",
                         "-c:a", "aac", *flags, media / f"{name}.mp4"], check=True)
-    env = dict(os.environ, JRT_TEST_REAL_FFMPEG=str(FFMPEG))
+    env = dict(os.environ, JRT_TEST_REAL_FFMPEG=str(FFMPEG),
+               JRT_SUBTITLE_FFMPEG=str(record_ffmpeg(folder, "subtitles")))
     env.pop("JRT_KEY", None)
     key = secrets.token_hex(32)
     worker_env = dict(env, JRT_KEY=key, JRT_FFMPEG=str(record_ffmpeg(folder, "worker")),
@@ -138,7 +141,7 @@ def run(folder):
     def videos(kind="Video"):
         return api("Items", Recursive=True, IncludeItemTypes=kind, SortBy="SortName")["Items"]
 
-    def add_library(name, collection, path, kind):
+    def add_library(name, collection, path, kind, count=2):
         api("Library/VirtualFolders", {"LibraryOptions": {
             "EnableRealtimeMonitor": False, "EnablePhotos": False, "EnableInternetProviders": False}},
             name=name, collectionType=collection, paths=path, refreshLibrary=True)
@@ -146,29 +149,29 @@ def run(folder):
         time.sleep(1)
         if not videos(kind):
             api("Library/Refresh", {})
-        until(lambda: len(videos(kind)) == 2 and all(v.get("RunTimeTicks") for v in videos(kind)))
+        until(lambda: len(videos(kind)) == count and all(v.get("RunTimeTicks") for v in videos(kind)))
         return [v["Id"] for v in videos(kind)]
 
-    def segment(item, session, ext="ts", index=0):
+    def segment(item, session, ext="ts", index=0, **options):
         return api(f"Videos/{item}/hls1/main/{index}.{ext}", MediaSourceId=item,
                    PlaySessionId=session, DeviceId="jrt", SegmentContainer=ext, SegmentLength=3,
                    MaxWidth=256 if VIDEOTOOLBOX else 320,
                    RuntimeTicks=max(0, index)*30000000, ActualSegmentLengthTicks=30000000,
                    VideoCodec="h264", AudioCodec="aac", VideoBitRate=450000, AudioBitRate=96000,
-                   AllowVideoStreamCopy=False, AllowAudioStreamCopy=False, EnableAutoStreamCopy=False)
+                   AllowVideoStreamCopy=False, AllowAudioStreamCopy=False, EnableAutoStreamCopy=False, **options)
 
     def decode(data):
         subprocess.run([FFMPEG, "-loglevel", "error", "-xerror", "-i", "pipe:0", "-frames:v", "1",
                         "-f", "null", "-"], input=data, check=True)
 
     @contextmanager
-    def expect_failure():
+    def expect_failure(status_codes=range(500, 600)):
         try:
             yield
         except RuntimeError as error:
-            assert 500 <= error.args[1] < 600, error
+            assert error.args[1] in status_codes, error
         else:
-            raise AssertionError("Jellyfin served a transcode despite a remote failure")
+            raise AssertionError("Jellyfin unexpectedly served a blocked request")
 
     def select_hardware(backend):
         path = "System/Configuration/encoding"
@@ -205,6 +208,7 @@ def run(folder):
         api("web/ConfigurationPage", name="Remote Transcode")
         settings = api(CONFIG)
         assert not settings["Enabled"] and not settings["HasSavedKey"] and not settings["HasEnvironmentKey"]
+        assert settings["SubtitleFFmpegAvailable"] and not settings["UseSubtitleFFmpeg"]
         image = api(f"{PLUGIN}/{settings['PluginVersion']}/Image")
         if repository:
             assert image.startswith(b"\x89PNG")
@@ -280,19 +284,43 @@ def run(folder):
         season.mkdir(parents=True)
         shutil.copy(media / "Aurora.mp4", season / "Test Series S01E01.mp4")
         shutil.copy(media / "Borealis.mp4", season / "Test Series S01E02.mp4")
-        first, second = add_library("Shows", "tvshows", shows, "Episode")
+
+        # Give a separate episode two text tracks and an identifiable font attachment.
+        subtitle = folder / "dialogue.srt"
+        subtitle.write_text("1\n00:00:01,000 --> 00:00:03,000\nEmbedded dialogue\n")
+        font = folder / "sample.ttf"
+        font.write_bytes(secrets.token_bytes(256))
+        subprocess.run([FFMPEG, "-loglevel", "error", "-i", media / "Aurora.mp4", "-i", subtitle,
+                        "-map", "0", "-map", "1", "-map", "1", "-c", "copy", "-c:s:0", "ass",
+                        "-attach", font, "-metadata:s:t", "mimetype=application/x-truetype-font",
+                        season / "Test Series S01E03.mkv"], check=True)
+        first, second, third = add_library("Shows", "tvshows", shows, "Episode", count=3)
+        source = f"Videos/{third}/{third}"
+        extraction_log = folder / "subtitles/calls.jsonl"
+        with expect_failure({404}):
+            api(f"{source}/Subtitles/2/0/Stream.ass")
+        assert not extraction_log.exists()
+        api(CONFIG, dict(api(CONFIG), UseSubtitleFFmpeg=True))
+        assert b"Embedded dialogue" in api(f"{source}/Subtitles/2/0/Stream.ass")
+        assert b"Embedded dialogue" in api(f"{source}/Subtitles/3/0/Stream.subrip")
+        assert api(f"{source}/Attachments/4") == font.read_bytes()
+        with expect_failure():
+            segment(third, secrets.token_hex(16), SubtitleStreamIndex=2, SubtitleMethod="Encode")
+        decode(segment(third, secrets.token_hex(16), SubtitleStreamIndex=2, SubtitleMethod="External"))
+        assert worker_log.read_text().count("FFmpeg running") == 4
+
         session = secrets.token_hex(16)
         decode(segment(first, session))
         playing = dict(ItemId=first, MediaSourceId=first, PlaySessionId=session, PlayMethod="Transcode",
                        PositionTicks=0, CanSeek=True)
         api("Sessions/Playing", playing)
         api("Sessions/Playing/Progress", dict(playing, PositionTicks=80000000))
-        until(lambda: worker_log.read_text().count("FFmpeg running") == 5, 10)
+        until(lambda: worker_log.read_text().count("FFmpeg running") == 6, 10)
         decode(segment(second, secrets.token_hex(16)))
-        assert worker_log.read_text().count("FFmpeg running") == 5
+        assert worker_log.read_text().count("FFmpeg running") == 6
         if VIDEOTOOLBOX:
             calls = worker_calls()
-            assert len(calls) == 5
+            assert len(calls) == 6
             for args in calls:
                 assert args[args.index("-codec:v:0") + 1] == "h264_videotoolbox", args
                 assert args[args.index("-hwaccel") + 1] == "videotoolbox", args
@@ -306,7 +334,9 @@ def run(folder):
             for args in rejected:
                 assert args[args.index("-codec:v:0") + 1] == "h264_nvenc", args
         assert json.loads(local.read_text()) == native_args
-        print("Jellyfin TS, fMP4, queue and episode prediction, toggle and remote-only failures passed")
+        extraction = [json.loads(line) for line in extraction_log.read_text().splitlines()]
+        assert all(("-vn" in args and "-an" in args) or args[0].startswith("-dump_attachment:") for args in extraction)
+        print("Jellyfin TS, fMP4, subtitles, attachments, prediction, toggle and remote-only failures passed")
 
 
 if __name__ == "__main__":

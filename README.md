@@ -77,11 +77,19 @@ Use a private network and restrict the listening port to the Jellyfin machine. E
 
 ## Playback behavior
 
-- The plugin decorates Jellyfin's stock `ITranscodeManager` and injects a routed `IMediaEncoder` into the manager and `EncodingHelper`. Leave Jellyfin's local FFmpeg and ffprobe installed for startup checks, library scans and image extraction. The plugin only controls playback jobs that go through the transcode manager. Avoid other plugins that replace it.
+- The plugin decorates Jellyfin's stock `ITranscodeManager` and injects a routed `IMediaEncoder` into the manager and `EncodingHelper`. Leave Jellyfin's local FFmpeg and ffprobe installed for startup checks, library scans and extraction. Avoid other plugins that replace the transcode manager.
 - Each bridge sends one file and Jellyfin's encoding arguments over an independent connection. The worker uses private per-job directories, fixed output names and a bounded number of FFmpeg processes. The bridge forwards FFmpeg diagnostics and Jellyfin's pause, resume and stop commands.
 - The worker writes a temporary copy as bytes arrive. For streamable inputs it simultaneously feeds the growing copy to FFmpeg. For MP4 and MOV the bridge checks whether the initialization box precedes media data. Tail-indexed MP4, seeks and conservative cases such as AVI and MXF wait for the full file. A failed pipe gets one seekable retry on the same worker with the same encoder before any media is published. A new seek job can require another full upload.
 - Completed MPEG-TS or fragmented MP4 segments, including the fMP4 initialization segment, return to Jellyfin as soon as they are ready. The bridge atomically renames each file to Jellyfin's requested cache path and restores native names in the final VOD playlist. The client keeps using the normal Jellyfin HLS endpoints.
 - Remote mode accepts single-file VOD HLS requests. Transcodes for live streams, progressive output, disc sources, external audio, subtitle burn-in and complex filter graphs are rejected. A client that needs one of these modes may report a playback error.
+
+### Subtitles and fonts
+
+Keep **Dashboard → Playback → Transcoding → Allow subtitle extraction on the fly** enabled for embedded text tracks. Choose a client that can render subtitles and leave forced burn-in off. Jellyfin can deliver SRT and ASS tracks separately while the worker handles the video. [Subtitle Extract](https://github.com/jellyfin/jellyfin-plugin-subtitleextract) is optional for extracting tracks ahead of playback.
+
+If a server-side FFmpeg wrapper blocks extraction, open **Remote Transcode**, select **Use separate FFmpeg for subtitle and font extraction** and save. This is off by default. While remote transcoding is enabled, only Jellyfin's stock subtitle and attachment services use the separate executable. Playback transcoding still requires the worker.
+
+The option appears when the plugin finds the standard Jellyfin FFmpeg installation on Linux, including the official container. For another installation, set `JRT_SUBTITLE_FFMPEG` in the Jellyfin server environment to the full path of a trusted FFmpeg executable and restart Jellyfin.
 
 ## Hardware acceleration
 

@@ -211,6 +211,6 @@ public sealed class ServiceRegistrator : IPluginServiceRegistrator
         var index = services.IndexOf(descriptor);
         services[index] = ServiceDescriptor.Describe(typeof(T), provider =>
             ActivatorUtilities.CreateInstance(provider, type,
-                new RoutedEncoder(provider.GetRequiredService<IMediaEncoder>(), null, path)), descriptor.Lifetime);
+                RoutedEncoder.ForExtraction(provider.GetRequiredService<IMediaEncoder>(), path)), descriptor.Lifetime);
     }
 }

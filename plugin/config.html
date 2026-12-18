@@ -28,6 +28,13 @@
                         <span>Remove saved key</span>
                     </label>
                 </div>
+                <div id="jrtSubtitleOptions" hidden>
+                    <label class="checkboxContainer">
+                        <input is="emby-checkbox" type="checkbox" id="jrtSubtitleFFmpeg">
+                        <span>Use separate FFmpeg for subtitle and font extraction</span>
+                    </label>
+                    <p class="fieldDescription">Use this if the server's FFmpeg wrapper blocks extraction. While remote transcoding is enabled, Jellyfin uses its installed FFmpeg or JRT_SUBTITLE_FFMPEG for subtitles and attachments. Playback transcodes still require the worker.</p>
+                </div>
                 <label class="checkboxContainer">
                     <input is="emby-checkbox" type="checkbox" id="jrtPredict">
                     <span>Predictive transcode</span>
@@ -46,6 +53,7 @@
         const key = page.querySelector('#jrtKey');
         const clear = page.querySelector('#jrtClear');
         const predict = page.querySelector('#jrtPredict');
+        const subtitleFFmpeg = page.querySelector('#jrtSubtitleFFmpeg');
         let savedKey, environmentKey;
         function updateKeyField() {
             const saved = savedKey && !clear.checked;
@@ -68,6 +76,8 @@
             enabled.checked = config.Enabled;
             worker.value = config.Worker;
             predict.checked = config.PredictiveTranscode;
+            page.querySelector('#jrtSubtitleOptions').hidden = !config.SubtitleFFmpegAvailable;
+            subtitleFFmpeg.checked = config.UseSubtitleFFmpeg;
             savedKey = config.HasSavedKey;
             environmentKey = config.HasEnvironmentKey;
             page.querySelector('#jrtClearContainer').style.display = savedKey ? '' : 'none';
@@ -96,6 +106,7 @@
                     Worker: worker.value.trim(),
                     JrtKey: clear.checked ? '' : key.value,
                     ClearJrtKey: clear.checked,
+                    UseSubtitleFFmpeg: subtitleFFmpeg.checked,
                     PredictiveTranscode: predict.checked
                 });
                 key.value = '';
