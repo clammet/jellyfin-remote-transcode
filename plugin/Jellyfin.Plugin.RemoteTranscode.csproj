@@ -9,5 +9,10 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Jellyfin.Controller" Version="12.4.0" ExcludeAssets="runtime" />
     <EmbeddedResource Include="config.html" />
+    <EmbeddedResource Include="$(IntermediateOutputPath)RemoteTranscode.svg" LogicalName="RemoteTranscode.svg" />
   </ItemGroup>
+  <Target Name="GeneratePluginImage" BeforeTargets="PrepareResources"
+          Inputs="../macos/AppIcon.svg;../scripts/plugin-image.py" Outputs="$(IntermediateOutputPath)RemoteTranscode.svg">
+    <Exec Command="python3 ../scripts/plugin-image.py &quot;$(IntermediateOutputPath)RemoteTranscode.svg&quot;" />
+  </Target>
 </Project>

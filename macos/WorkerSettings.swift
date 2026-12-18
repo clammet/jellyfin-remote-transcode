@@ -29,7 +29,7 @@ struct WorkerSettings: View {
                         .disabled(!SharedKey.valid(draft.key))
                     }
                 } footer: {
-                    Text("Set JRT_KEY on the Jellyfin server to the same key. This Mac stores the key in local preferences.")
+                    Text("Paste this key into the JRT key field in Jellyfin’s Remote Transcode settings. This Mac stores the key in local preferences.")
                 }
                 Section {
                     TextField("Listen address", text: $draft.host)

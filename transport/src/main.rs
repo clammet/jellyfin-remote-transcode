@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     let mode = args.next().unwrap_or_default();
     let Some(addr) = args.next() else {
         bail!("usage: jrt serve HOST:PORT [MAX_JOBS]  (requires JRT_KEY, optional JRT_FFMPEG)");
@@ -19,6 +19,11 @@ async fn main() -> Result<()> {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         line.trim_end().to_owned()
+    } else if matches!(mode.as_str(), "bridge" | "predict")
+        && args.next_if(|arg| arg == "--key-file").is_some()
+    {
+        let path = args.next().context("missing key file path")?;
+        std::fs::read_to_string(path).context("cannot read JRT key file")?
     } else {
         std::env::var("JRT_KEY").context("missing JRT_KEY")?
     };

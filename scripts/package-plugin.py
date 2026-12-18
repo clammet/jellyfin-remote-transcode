@@ -15,11 +15,14 @@ def package(folder, repository, version):
     build = version.split(".")[3]
     dll = "Jellyfin.Plugin.RemoteTranscode.dll"
     archive = folder / "RemoteTranscode-Jellyfin.zip"
+    image = folder / "RemoteTranscode.png"
+    release = f"https://github.com/{repository}/releases/download/build-{build}"
     with tarfile.open(folder / "RemoteTranscode-Linux-arm64.tar.gz") as pi, \
             zipfile.ZipFile(folder / "RemoteTranscode-macOS-arm64.zip") as mac, \
             zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as plugin:
         files = {
             dll: pi.extractfile(f"RemoteTranscode/{dll}").read(),
+            image.name: image.read_bytes(),
             "jrt-linux-arm64": pi.extractfile("RemoteTranscode/jrt").read(),
             "jrt-linux-x64": (folder / "jrt-linux-x64").read_bytes(),
             "jrt-osx-arm64": mac.read("Remote Transcode.app/Contents/MacOS/jrt"),
@@ -29,7 +32,7 @@ def package(folder, repository, version):
                 raise ValueError(f"Empty package file: {name}")
             # Actions artifacts lose Unix modes. Jellyfin restores them from the ZIP.
             entry = zipfile.ZipInfo(name)
-            entry.external_attr = (0o100644 if name == dll else 0o100755) << 16
+            entry.external_attr = (0o100755 if name.startswith("jrt-") else 0o100644) << 16
             plugin.writestr(entry, binary, zipfile.ZIP_DEFLATED)
 
     manifest = [{
@@ -37,13 +40,14 @@ def package(folder, repository, version):
         "name": "Remote Transcode",
         "owner": repository.split("/")[0],
         "category": "General",
+        "imageUrl": f"{release}/{image.name}",
         "overview": "Send local-file HLS jobs to a remote FFmpeg worker.",
         "description": "For Linux ARM64, Linux x64 and Apple silicon servers. "
-                       "Configure a worker and set JRT_KEY on both machines before enabling.",
+                       "Enter the worker address and shared JRT key in the plugin settings before enabling.",
         "versions": [{
             "version": version,
             "targetAbi": controller.attrib["Version"] + ".0",
-            "sourceUrl": f"https://github.com/{repository}/releases/download/build-{build}/{archive.name}",
+            "sourceUrl": f"{release}/{archive.name}",
             "checksum": hashlib.md5(archive.read_bytes(), usedforsecurity=False).hexdigest(),
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "changelog": f"https://github.com/{repository}/releases/tag/build-{build}",

@@ -36,6 +36,7 @@ app: transport $(PACKAGE_DIR)/AppIcon.icns
 	install -m 644 macos/Info.plist "$(APP)/Contents/Info.plist"
 	$(if $(APP_BUILD),plutil -replace CFBundleVersion -string "$(APP_BUILD)" "$(APP)/Contents/Info.plist")
 	install -m 644 $(PACKAGE_DIR)/AppIcon.icns "$(APP)/Contents/Resources/AppIcon.icns"
+	install -m 644 macos/AppIcon.svg "$(APP)/Contents/Resources/AppIcon.svg"
 	install -m 755 $(BINARY) "$(APP)/Contents/MacOS/jrt"
 	$(SWIFT) -O macos/*.swift -o "$(APP)/Contents/MacOS/RemoteTranscode"
 	codesign --force --sign "$(SIGN_IDENTITY)" "$(APP)/Contents/MacOS/jrt"

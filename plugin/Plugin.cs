@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices;
+using System.Xml.Serialization;
+using Jellyfin.Extensions;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
 using MediaBrowser.Controller;
@@ -18,21 +20,100 @@ public sealed class Configuration : BasePluginConfiguration
     public bool PredictiveTranscode { get; set; }
     public string Worker { get; set; } = "127.0.0.1:9876";
 
+    // Only accept the secret on update. Never serialize it into XML or return it to the client.
+    [XmlIgnore]
+    public string? JrtKey { internal get; set; }
+    [XmlIgnore]
+    public bool ClearJrtKey { internal get; set; }
+    [XmlIgnore]
+    public bool HasSavedKey => File.Exists(Plugin.Instance?.KeyPath);
+    [XmlIgnore]
+    public bool HasEnvironmentKey => ValidKey(Environment.GetEnvironmentVariable("JRT_KEY"));
+    [XmlIgnore]
+    public string? PluginVersion => Plugin.Instance?.Version.ToString();
+
+    internal static bool ValidKey(string? key) => key is { Length: 64 } && key.All(Uri.IsHexDigit);
+
+    // Jellyfin logs the whole command and owns the playback process environment.
+    internal string BridgeArguments => HasSavedKey
+        ? $"{Worker} --key-file \"{Plugin.Instance!.KeyPath.EscapeProcessArgument()}\""
+        : Worker;
+
     internal bool ValidEndpoint =>
         Uri.TryCreate("tcp://" + Worker, UriKind.Absolute, out var address)
         && address.Port > 0 && address.HostNameType is UriHostNameType.Dns or UriHostNameType.IPv4 or UriHostNameType.IPv6
         && string.Equals(Worker, address.Authority, StringComparison.OrdinalIgnoreCase);
 }
 
-public sealed class Plugin : BasePlugin<Configuration>, IHasWebPages
+public sealed class Plugin : BasePlugin<Configuration>, IHasWebPages, IHasEmbeddedImage
 {
-    public Plugin(IApplicationPaths paths, IXmlSerializer serializer) : base(paths, serializer)
+    public Plugin(IApplicationPaths paths, IXmlSerializer serializer, IPluginManager plugins) : base(paths, serializer)
     {
         Instance = this;
+        // Jellyfin 12.4 only registers embedded images automatically for built-in plugins.
+        if (plugins.Plugins.FirstOrDefault(p => p.DllFiles.Contains(AssemblyFilePath)) is { } local)
+        {
+            local.Manifest.ImageResourceName = ImageResourceName;
+        }
     }
 
+    public string ImageResourceName => "RemoteTranscode.svg";
     internal static Plugin? Instance { get; private set; }
     internal static string Bridge { get; } = FindBridge();
+    internal string KeyPath => Path.ChangeExtension(ConfigurationFilePath, ".key");
+
+    public override void UpdateConfiguration(BasePluginConfiguration configuration)
+    {
+        var config = (Configuration)configuration;
+        var key = config.JrtKey?.Trim();
+        if (!string.IsNullOrEmpty(key))
+        {
+            SaveKey(key);
+        }
+        else if (config.ClearJrtKey)
+        {
+            File.Delete(KeyPath);
+        }
+
+        config.JrtKey = null;
+        config.ClearJrtKey = false;
+        base.UpdateConfiguration(config);
+    }
+
+    private void SaveKey(string key)
+    {
+        if (!Configuration.ValidKey(key))
+        {
+            throw new ArgumentException("The JRT key must contain 64 hexadecimal characters.");
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            throw new PlatformNotSupportedException("Remote Transcode requires Linux or macOS.");
+        }
+
+        // Replace atomically so a concurrent bridge never reads a partial key.
+        var directory = ApplicationPaths.PluginConfigurationsPath;
+        Directory.CreateDirectory(directory);
+        var temp = Path.Combine(directory, Path.GetRandomFileName());
+        var file = new FileStream(temp, new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+        });
+        try
+        {
+            using (file)
+            {
+                file.Write(System.Text.Encoding.ASCII.GetBytes(key));
+            }
+            File.Move(temp, KeyPath, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(temp);
+        }
+    }
 
     private static string FindBridge()
     {

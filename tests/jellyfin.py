@@ -18,7 +18,8 @@ from contextlib import ExitStack, contextmanager
 ROOT = Path(__file__).resolve().parents[1]
 JRT = ROOT / "transport/target/release/jrt"
 DLL = ROOT / "plugin/bin/Release/net10.0/Jellyfin.Plugin.RemoteTranscode.dll"
-CONFIG = "Plugins/ce6c4aeb-57d3-4b58-84c7-3bef893a96bd/Configuration"
+PLUGIN = "Plugins/ce6c4aeb-57d3-4b58-84c7-3bef893a96bd"
+CONFIG = f"{PLUGIN}/Configuration"
 FFMPEG = Path(shutil.which(os.environ.get("JRT_FFMPEG", "ffmpeg"))).resolve()
 VIDEOTOOLBOX = os.environ.get("JRT_TEST_VIDEOTOOLBOX") == "1"
 
@@ -106,8 +107,10 @@ def run(folder):
         subprocess.run([FFMPEG, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
                         "-f", "lavfi", "-i", "sine", "-t", "12", "-c:v", "libx264", "-preset", "ultrafast",
                         "-c:a", "aac", *flags, media / f"{name}.mp4"], check=True)
-    env = dict(os.environ, JRT_KEY=secrets.token_hex(32), JRT_TEST_REAL_FFMPEG=str(FFMPEG))
-    worker_env = dict(env, JRT_FFMPEG=str(record_ffmpeg(folder, "worker")),
+    env = dict(os.environ, JRT_TEST_REAL_FFMPEG=str(FFMPEG))
+    env.pop("JRT_KEY", None)
+    key = secrets.token_hex(32)
+    worker_env = dict(env, JRT_KEY=key, JRT_FFMPEG=str(record_ffmpeg(folder, "worker")),
                       JRT_TEST_REAL_FFMPEG=shutil.which(os.environ.get("JRT_TEST_WORKER_FFMPEG", str(FFMPEG))))
     server = [os.environ["JELLYFIN"], "--nowebclient", "--nonetchange", "--ffmpeg", record_ffmpeg(folder, "server"),
               "-d", folder / "data", "-C", folder / "cache", "-c", config, "-l", folder / "logs"]
@@ -201,7 +204,19 @@ def run(folder):
             print(f"Installed Remote Transcode {version} from {repository} and restarted Jellyfin")
         api("web/ConfigurationPage", name="Remote Transcode")
         settings = api(CONFIG)
-        assert not settings["Enabled"]
+        assert not settings["Enabled"] and not settings["HasSavedKey"] and not settings["HasEnvironmentKey"]
+        image = api(f"{PLUGIN}/{settings['PluginVersion']}/Image")
+        if repository:
+            assert image.startswith(b"\x89PNG")
+        else:
+            assert b"<svg" in image
+        api(CONFIG, dict(settings, JrtKey=secrets.token_hex(32)))
+        api(CONFIG, dict(settings, JrtKey=key))
+        settings = api(CONFIG)
+        assert settings["HasSavedKey"] and key not in json.dumps(settings)
+        key_file, = plugins.glob("configurations/*.key")
+        assert key_file.stat().st_mode & 0o077 == 0
+        assert all(key not in path.read_text() for path in key_file.parent.glob("*.xml"))
         settings.update(Enabled=True, Worker=endpoint, PredictiveTranscode=True)
         api(CONFIG, settings)
         if VIDEOTOOLBOX:
@@ -222,6 +237,8 @@ def run(folder):
         decode(init + segment(first, session, "mp4"))
         assert worker_log.read_text().count("FFmpeg running") == 3
         assert not local.exists(), "a remote request ran FFmpeg on the server"
+        assert key not in (folder / "server.log").read_text()
+        assert all(key not in path.read_text() for path in (folder / "logs").glob("FFmpeg*"))
         api(CONFIG, dict(settings, Enabled=False))
         decode(segment(second, secrets.token_hex(16)))
         assert worker_log.read_text().count("FFmpeg running") == 3, "disabled plugin started a remote job"
@@ -247,6 +264,15 @@ def run(folder):
         missing.rename(bridge)
         assert json.loads(local.read_text()) == native_args
         assert worker_log.read_text().count("FFmpeg running") == 3
+
+        # Restart with a service key and clear the plugin override before the next jobs.
+        server_stack.close()
+        instance = server_stack.enter_context(process(server, folder / "server.log", dict(env, JRT_KEY=key)))
+        until(started, 60)
+        settings = api(CONFIG)
+        assert settings["HasSavedKey"] and settings["HasEnvironmentKey"]
+        api(CONFIG, dict(settings, ClearJrtKey=True))
+        assert not api(CONFIG)["HasSavedKey"] and not key_file.exists()
 
         # No queue supplied. Jellyfin's episode order should provide the next video.
         shows = folder / "shows"

@@ -1,4 +1,4 @@
-# Jellyfin Remote Transcode
+# <img src="macos/AppIcon.svg" width="48" alt="" align="center"> Jellyfin Remote Transcode
 
 Run Jellyfin's on-demand HLS jobs on a second machine without mounting the media library there. Jellyfin handles authorization, playback URLs, playlists, segment requests and cache cleanup. A Rust executable called `jrt` runs in two places. Jellyfin launches it as a bridge for each eligible job, and the remote machine runs it as a persistent FFmpeg worker.
 
@@ -26,12 +26,12 @@ If switching from a manual install, stop Jellyfin and move the old `RemoteTransc
 
 For a 64-bit Raspberry Pi, download `RemoteTranscode-Linux-arm64.tar.gz` from [GitHub Releases](https://github.com/clammet/jellyfin-remote-transcode/releases/latest). Stop Jellyfin and extract the archive into its plugins directory. The DLL and executable `jrt` must be side by side in the `RemoteTranscode` folder. Ensure the Jellyfin service account can execute the binary and restart Jellyfin.
 
-To build locally, install a current stable Rust toolchain, a .NET SDK capable of building `net10.0`, and Make. Run `make package` for the host platform or `rustup target add aarch64-unknown-linux-musl` followed by `make package-pi` for a 64-bit Pi. Install the resulting archive from `dist` as above.
+To build locally, install a current stable Rust toolchain, a .NET SDK capable of building `net10.0`, Python 3.8 or later for the plugin artwork, and Make. Run `make package` for the host platform or `rustup target add aarch64-unknown-linux-musl` followed by `make package-pi` for a 64-bit Pi. Install the resulting archive from `dist` as above.
 
 ## Configure the worker and server
 
 1. For the **[macOS menu bar app](#macos-menu-bar-app)**, follow the instructions below and skip to step 4. For a command-line worker, install FFmpeg. The [Jellyfin builds](https://github.com/jellyfin/jellyfin-ffmpeg/releases) are recommended for the full set of filters. On macOS, standard Homebrew FFmpeg also works for common VideoToolbox jobs. Run `make transport` to build `transport/target/release/jrt` with Rust alone. If the platforms match, you can copy the packaged executable instead.
-2. Generate one key with `openssl rand -hex 32`. Set **the same 64 hex characters** as the `JRT_KEY` environment variable for the Jellyfin service and the worker. Keep the key in a private service configuration or secret store. Restart Jellyfin after setting it.
+2. Generate a key with `openssl rand -hex 32`. Set the worker’s `JRT_KEY` environment variable to those **64 hexadecimal characters**. Keep a copy in a private service configuration or secret store.
 3. Start the worker with the command below. This example selects the first FFmpeg on your PATH. To use a portable build, set `JRT_FFMPEG` to its extracted executable instead. Replace the example private address with an address on the worker. For a single-machine test use `127.0.0.1:9876` on both sides.
 
 ```sh
@@ -39,15 +39,19 @@ export JRT_FFMPEG="$(command -v ffmpeg)"
 ./transport/target/release/jrt serve 192.168.1.20:9876 4
 ```
 
-4. In **Dashboard → Plugins → Remote Transcode**, set the worker host and port, check **Enable remote transcoding**, and save. **Predictive transcode** is optional. Both switches default to off. Changes apply to new jobs. Select the worker's acceleration settings under **Dashboard → Playback → Transcoding** before starting playback.
+4. In **Dashboard → Plugins → Remote Transcode**, set the worker host and port, paste the same value into **JRT key**, check **Enable remote transcoding**, and save. **Predictive transcode** is optional. Both switches default to off. Changes apply to new jobs. Select the worker's acceleration settings under **Dashboard → Playback → Transcoding** before starting playback.
 5. Play a local video and select a lower playback quality to trigger an HLS transcode. Check the worker for an FFmpeg start and Jellyfin's transcode log for the bridge. A direct play session leaves the worker idle.
+
+Jellyfin stores the key in plain text in an owner-only `.key` file beside the plugin configuration. Protect this directory and its backups. Leave **JRT key** blank to keep a saved key, or paste a replacement and save. If the Jellyfin service already has `JRT_KEY` set, the plugin uses it whenever there is no saved key. Select **Remove saved key** and save to return to that setup.
 
 ### macOS menu bar app
 
-On macOS 14 or later, unzip [`RemoteTranscode-macOS-arm64.zip`](https://github.com/clammet/jellyfin-remote-transcode/releases/latest/download/RemoteTranscode-macOS-arm64.zip) or install Rust and the Xcode command line tools and run `make app`. The local build produces **`dist/Remote Transcode.app`** with its own copy of the worker. Both builds use ad hoc signing. A native Mac `make package` also builds the app alongside the server archive. The app alone needs no .NET SDK.
+On Apple silicon with macOS 14 or later, download and unzip [`RemoteTranscode-macOS-arm64.zip`](https://github.com/clammet/jellyfin-remote-transcode/releases/latest/download/RemoteTranscode-macOS-arm64.zip). The download uses an ad hoc signature and isn't notarized by Apple, so macOS may block it on first launch.
 
-1. Move the app to Applications, open it and click the TV icon in the menu bar. Choose **Settings**.
-2. Paste an existing key or click **Generate Key** and **Copy Key**. The app saves the key in plain text in local preferences. Set the same value as `JRT_KEY` for the Jellyfin service and restart Jellyfin.
+To build locally on macOS 14 or later, install Rust and the Xcode command line tools and run `make app`. This produces **`dist/Remote Transcode.app`** with its own copy of the worker. A native Mac `make package` also builds the app alongside the server archive. The app alone needs no .NET SDK.
+
+1. Move the app to Applications and open it. If macOS says Apple could not verify the app, click **Done**. Only if you trust the download, go to **System Settings → Privacy & Security**, click **Open Anyway** for Remote Transcode and confirm ([Apple's instructions](https://support.apple.com/en-us/102445)). Once the app opens, click the TV icon in the menu bar and choose **Settings**.
+2. Paste an existing key or click **Generate Key** and **Copy Key**. The app saves the key in plain text in local preferences. Paste the copied value into **JRT key** in the Jellyfin plugin settings.
 3. For a remote Jellyfin server, replace `127.0.0.1` with the Mac’s private IP address. Use the same address and port in the plugin. Choose a stream limit. On Apple silicon, check **Automatically update Jellyfin FFmpeg** to download and use Jellyfin’s latest `macarm64` build. You can also use the detected Homebrew FFmpeg or click **Choose** for a custom executable.
 4. Click **Save & Start**. The worker starts whenever the app opens. Enable **Open at Login** in the menu bar to start it when you sign in to macOS. If macOS requests approval, follow the link to Login Items in System Settings.
 
@@ -98,7 +102,7 @@ Unclaimed predictions expire after three minutes. At least one worker slot is re
 
 Every push to `main` runs the Release workflow. It publishes the Pi archive, Mac app, `RemoteTranscode-Jellyfin.zip` and `manifest.json` together in [GitHub Releases](https://github.com/clammet/jellyfin-remote-transcode/releases). No GitHub Pages configuration or separate manifest commit is required.
 
-The workflow appends the build number to the project's three-part plugin version and uses the Jellyfin.Controller dependency for the target ABI. The stable repository URL follows the latest release. Each manifest advertises one build and pins its ZIP URL and checksum to that release. Keep all four assets together when publishing manually.
+The workflow appends the build number to the project's three-part plugin version and uses the Jellyfin.Controller dependency for the target ABI. The stable repository URL follows the latest release. Each manifest advertises one build and pins its ZIP URL and checksum to that release. Keep the packages, `manifest.json` and the generated `RemoteTranscode.png` catalog image together when publishing manually.
 
 ## Verification
 

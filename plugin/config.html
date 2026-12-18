@@ -5,7 +5,10 @@
 <div id="remoteTranscodePage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
     <div data-role="content">
         <div class="content-primary">
-            <h1>Remote Transcode</h1>
+            <h1 style="display:flex;align-items:center;gap:.35em">
+                <img id="jrtIcon" alt="" style="width:1.6em;height:1.6em;object-fit:cover;border-radius:22%" hidden>
+                Remote Transcode
+            </h1>
             <form id="remoteTranscodeSettings">
                 <label class="checkboxContainer">
                     <input is="emby-checkbox" type="checkbox" id="jrtEnabled">
@@ -14,7 +17,16 @@
                 <p class="fieldDescription">While enabled, playback transcodes must run on the worker. Unsupported jobs and worker failures stop playback. Direct play still works. Turning this off restores local transcoding.</p>
                 <div class="inputContainer">
                     <input is="emby-input" type="text" id="jrtWorker" label="Worker host and port" required pattern="[^\s\/]+:[0-9]{1,5}" placeholder="worker.local:9876">
-                    <div class="fieldDescription">Set the same JRT_KEY on both machines. Select the worker's hardware acceleration method under Playback → Transcoding. Changes apply to new jobs.</div>
+                    <div class="fieldDescription">Select the worker's hardware acceleration method under Playback → Transcoding. Changes apply to new jobs.</div>
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="password" id="jrtKey" label="JRT key" autocomplete="new-password"
+                           pattern="[a-fA-F0-9]{64}" title="Enter exactly 64 hexadecimal characters" aria-describedby="jrtKeyStatus">
+                    <div class="fieldDescription" id="jrtKeyStatus"></div>
+                    <label class="checkboxContainer" id="jrtClearContainer" style="display:none">
+                        <input is="emby-checkbox" type="checkbox" id="jrtClear">
+                        <span>Remove saved key</span>
+                    </label>
                 </div>
                 <label class="checkboxContainer">
                     <input is="emby-checkbox" type="checkbox" id="jrtPredict">
@@ -31,13 +43,44 @@
         const page = document.getElementById('remoteTranscodePage');
         const enabled = page.querySelector('#jrtEnabled');
         const worker = page.querySelector('#jrtWorker');
+        const key = page.querySelector('#jrtKey');
+        const clear = page.querySelector('#jrtClear');
         const predict = page.querySelector('#jrtPredict');
+        let savedKey, environmentKey;
+        function updateKeyField() {
+            const saved = savedKey && !clear.checked;
+            const needsKey = enabled.checked && !saved && !environmentKey;
+            clear.setCustomValidity(clear.checked && needsKey
+                ? 'Disable remote transcoding before removing the only key.' : '');
+            key.required = needsKey && !clear.checked;
+            key.disabled = clear.checked;
+            key.placeholder = saved ? 'Leave blank to keep the saved key' : '64 hexadecimal characters';
+            page.querySelector('#jrtKeyStatus').textContent = saved
+                ? 'A key is saved. Paste a new worker key to replace it.'
+                : environmentKey ? 'Using the server’s JRT_KEY. A saved key takes priority.'
+                : 'Paste the shared key from the worker. Jellyfin stores it in a private file on the server.';
+        }
+        enabled.addEventListener('change', updateKeyField);
+        clear.addEventListener('change', updateKeyField);
+        key.addEventListener('input', () => { key.value = key.value.trim(); });
         worker.addEventListener('input', () => worker.setCustomValidity(''));
-        page.addEventListener('pageshow', async function () {
-            const config = await ApiClient.getPluginConfiguration(id);
+        function loadSettings(config) {
             enabled.checked = config.Enabled;
             worker.value = config.Worker;
             predict.checked = config.PredictiveTranscode;
+            savedKey = config.HasSavedKey;
+            environmentKey = config.HasEnvironmentKey;
+            page.querySelector('#jrtClearContainer').style.display = savedKey ? '' : 'none';
+            clear.checked = false;
+            key.value = '';
+            updateKeyField();
+        }
+        page.addEventListener('pageshow', async function () {
+            const config = await ApiClient.getPluginConfiguration(id);
+            const icon = page.querySelector('#jrtIcon');
+            icon.onload = () => { icon.hidden = false; };
+            icon.src = ApiClient.getUrl('Plugins/' + id + '/' + config.PluginVersion + '/Image');
+            loadSettings(config);
         });
         page.querySelector('form').addEventListener('submit', async function (event) {
             event.preventDefault();
@@ -47,12 +90,20 @@
                 worker.reportValidity();
                 return;
             }
-            const config = await ApiClient.getPluginConfiguration(id);
-            config.Enabled = enabled.checked;
-            config.Worker = worker.value.trim();
-            config.PredictiveTranscode = predict.checked;
-            const result = await ApiClient.updatePluginConfiguration(id, config);
-            Dashboard.processPluginConfigurationUpdateResult(result);
+            try {
+                const result = await ApiClient.updatePluginConfiguration(id, {
+                    Enabled: enabled.checked,
+                    Worker: worker.value.trim(),
+                    JrtKey: clear.checked ? '' : key.value,
+                    ClearJrtKey: clear.checked,
+                    PredictiveTranscode: predict.checked
+                });
+                key.value = '';
+                loadSettings(await ApiClient.getPluginConfiguration(id));
+                Dashboard.processPluginConfigurationUpdateResult(result);
+            } catch {
+                Dashboard.alert('Could not confirm the Remote Transcode settings. Check the Jellyfin server log.');
+            }
         });
     })();
     </script>

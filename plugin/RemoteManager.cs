@@ -33,7 +33,7 @@ internal sealed class RemoteManager(ITranscodeManager native, RoutedEncoder enco
         }
 
         if (!config.ValidEndpoint || !File.Exists(Plugin.Bridge)
-            || Environment.GetEnvironmentVariable("JRT_KEY") is not { Length: 64 } key || !key.All(Uri.IsHexDigit))
+            || !(config.HasSavedKey || config.HasEnvironmentKey))
         {
             throw new FfmpegException("Remote Transcode requires a worker endpoint, jrt executable and valid JRT_KEY.");
         }
@@ -54,7 +54,7 @@ internal sealed class RemoteManager(ITranscodeManager native, RoutedEncoder enco
         }
 
         commandLineArguments = PrepareHardware(state, settings.GetEncodingOptions(), commandLineArguments);
-        var args = $"bridge {config.Worker} {commandLineArguments}";
+        var args = $"bridge {config.BridgeArguments} {commandLineArguments}";
         encoder.Remote.Value = true;
         var job = await native.StartFfMpeg(state, outputPath, args, userId, transcodingJobType,
             cancellationTokenSource, workingDirectory).ConfigureAwait(false);

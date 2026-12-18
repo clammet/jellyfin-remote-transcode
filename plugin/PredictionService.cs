@@ -90,10 +90,10 @@ internal sealed class PredictionService : IDisposable
 
         var next = _queue.Next(profile.User, e.PlaySessionId, profile.Item);
         var token = _shutdown.Token;
-        _ = Task.Run(() => PredictAsync(config.Worker, profile, next, token), token);
+        _ = Task.Run(() => PredictAsync(config.BridgeArguments, profile, next, token), token);
     }
 
-    private async Task PredictAsync(string worker, Profile profile, Guid? nextId, CancellationToken token)
+    private async Task PredictAsync(string bridgeArguments, Profile profile, Guid? nextId, CancellationToken token)
     {
         try
         {
@@ -133,7 +133,7 @@ internal sealed class PredictionService : IDisposable
             using var process = new Process
             {
                 StartInfo = new ProcessStartInfo(Plugin.Bridge,
-                    $"predict {worker} {profile.BeforeInput}-i {input}{profile.AfterInput}")
+                    $"predict {bridgeArguments} {profile.BeforeInput}-i {input}{profile.AfterInput}")
                 {
                     UseShellExecute = false,
                     RedirectStandardInput = true,
