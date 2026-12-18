@@ -6,27 +6,45 @@ This release targets [Jellyfin Server 12.4](https://github.com/jellyfin/jellyfin
 
 **Remote mode never falls back to local playback transcoding.** With the plugin loaded and enabled, a missing, busy or unreachable worker, a rejected command or an unsupported job fails the request. Direct play works without the worker. The switch defaults to off. Disabling or removing the plugin restores Jellyfin's normal local behavior.
 
-## Build and install
+## Install from the Jellyfin dashboard
 
-GitHub Actions builds both packages on pushes to `main` and publishes them together in [GitHub Releases](https://github.com/clammet/jellyfin-remote-transcode/releases). Use `RemoteTranscode-Linux-arm64.tar.gz` for a 64-bit Raspberry Pi 5 and `RemoteTranscode-macOS-arm64.zip` for an Apple silicon Mac.
+The catalog package supports Jellyfin 12.4 on **Linux ARM64** (including a 64-bit Raspberry Pi), **Linux x64** and **Apple silicon macOS**. It includes the server plugin and the native bridge. The [worker](#configure-the-worker-and-server) runs separately.
 
-1. Install a current stable Rust toolchain, a .NET SDK capable of building `net10.0`, and Make. From the repository root, run `make package`. The result is a platform-specific archive under `dist` and an unpacked `dist/RemoteTranscode` folder.
-2. For a **64-bit Raspberry Pi** running Jellyfin, run `rustup target add aarch64-unknown-linux-musl` and `make package-pi` on the build machine. This creates `dist/RemoteTranscode-Linux-arm64.tar.gz` with a static Linux bridge. Stop Jellyfin and extract the appropriate archive into its plugins directory. The DLL and executable `jrt` must be side by side in the `RemoteTranscode` folder. Ensure the Jellyfin service account can execute the binary.
-3. On the worker, install FFmpeg. The [Jellyfin builds](https://github.com/jellyfin/jellyfin-ffmpeg/releases) are recommended for the full set of filters. On macOS, standard Homebrew FFmpeg also works for common VideoToolbox jobs. For the **[macOS menu bar app](#macos-menu-bar-app)**, follow the instructions below and skip to step 6. For a command-line worker, run `make transport` to build `transport/target/release/jrt` with Rust alone. If the platforms match, you can copy the packaged executable instead.
-4. Generate one key with `openssl rand -hex 32`. Set **the same 64 hex characters** as the `JRT_KEY` environment variable for the Jellyfin service and the worker. Keep the key in a private service configuration or secret store. Restart Jellyfin after setting it.
-5. Start the worker with the command below. This example selects the first FFmpeg on your PATH. To use a portable build, set `JRT_FFMPEG` to its extracted executable instead. Replace the example private address with an address on the worker. For a single-machine test use `127.0.0.1:9876` on both sides.
+1. Open **Dashboard → Plugins → Manage Repositories** and select **+**.
+2. Name the repository **Remote Transcode**, paste this URL and save.
+
+   ```text
+   https://github.com/clammet/jellyfin-remote-transcode/releases/latest/download/manifest.json
+   ```
+
+3. Open **Catalog**, select **Remote Transcode** under **General**, install it and restart Jellyfin.
+4. [Configure the worker and server](#configure-the-worker-and-server). Leave the repository enabled so Jellyfin can find updates. Restart Jellyfin after installing an update.
+
+If switching from a manual install, stop Jellyfin and move the old `RemoteTranscode` folder out of the plugins directory first. Keep the `configurations` directory. Start Jellyfin and follow the steps above.
+
+### Manual installation and source builds
+
+For a 64-bit Raspberry Pi, download `RemoteTranscode-Linux-arm64.tar.gz` from [GitHub Releases](https://github.com/clammet/jellyfin-remote-transcode/releases/latest). Stop Jellyfin and extract the archive into its plugins directory. The DLL and executable `jrt` must be side by side in the `RemoteTranscode` folder. Ensure the Jellyfin service account can execute the binary and restart Jellyfin.
+
+To build locally, install a current stable Rust toolchain, a .NET SDK capable of building `net10.0`, and Make. Run `make package` for the host platform or `rustup target add aarch64-unknown-linux-musl` followed by `make package-pi` for a 64-bit Pi. Install the resulting archive from `dist` as above.
+
+## Configure the worker and server
+
+1. For the **[macOS menu bar app](#macos-menu-bar-app)**, follow the instructions below and skip to step 4. For a command-line worker, install FFmpeg. The [Jellyfin builds](https://github.com/jellyfin/jellyfin-ffmpeg/releases) are recommended for the full set of filters. On macOS, standard Homebrew FFmpeg also works for common VideoToolbox jobs. Run `make transport` to build `transport/target/release/jrt` with Rust alone. If the platforms match, you can copy the packaged executable instead.
+2. Generate one key with `openssl rand -hex 32`. Set **the same 64 hex characters** as the `JRT_KEY` environment variable for the Jellyfin service and the worker. Keep the key in a private service configuration or secret store. Restart Jellyfin after setting it.
+3. Start the worker with the command below. This example selects the first FFmpeg on your PATH. To use a portable build, set `JRT_FFMPEG` to its extracted executable instead. Replace the example private address with an address on the worker. For a single-machine test use `127.0.0.1:9876` on both sides.
 
 ```sh
 export JRT_FFMPEG="$(command -v ffmpeg)"
 ./transport/target/release/jrt serve 192.168.1.20:9876 4
 ```
 
-6. In **Dashboard → Plugins → Remote Transcode**, set the worker host and port, check **Enable remote transcoding**, and save. **Predictive transcode** is optional. Both switches default to off. Changes apply to new jobs. Select the worker's acceleration settings under **Dashboard → Playback → Transcoding** before starting playback.
-7. Play a local video and select a lower playback quality to trigger an HLS transcode. Check the worker for an FFmpeg start and Jellyfin's transcode log for the bridge. A direct play session leaves the worker idle.
+4. In **Dashboard → Plugins → Remote Transcode**, set the worker host and port, check **Enable remote transcoding**, and save. **Predictive transcode** is optional. Both switches default to off. Changes apply to new jobs. Select the worker's acceleration settings under **Dashboard → Playback → Transcoding** before starting playback.
+5. Play a local video and select a lower playback quality to trigger an HLS transcode. Check the worker for an FFmpeg start and Jellyfin's transcode log for the bridge. A direct play session leaves the worker idle.
 
 ### macOS menu bar app
 
-On macOS 14 or later, unzip the Apple silicon release or install Rust and the Xcode command line tools and run `make app`. The local build produces **`dist/Remote Transcode.app`** with its own copy of the worker. Both builds use ad hoc signing. A native Mac `make package` also builds the app alongside the server archive. The app alone needs no .NET SDK.
+On macOS 14 or later, unzip [`RemoteTranscode-macOS-arm64.zip`](https://github.com/clammet/jellyfin-remote-transcode/releases/latest/download/RemoteTranscode-macOS-arm64.zip) or install Rust and the Xcode command line tools and run `make app`. The local build produces **`dist/Remote Transcode.app`** with its own copy of the worker. Both builds use ad hoc signing. A native Mac `make package` also builds the app alongside the server archive. The app alone needs no .NET SDK.
 
 1. Move the app to Applications, open it and click the TV icon in the menu bar. Choose **Settings**.
 2. Paste an existing key or click **Generate Key** and **Copy Key**. The app saves the key in plain text in local preferences. Set the same value as `JRT_KEY` for the Jellyfin service and restart Jellyfin.
@@ -76,9 +94,17 @@ The worker starts a speculative job using the current encoding profile at segmen
 
 Unclaimed predictions expire after three minutes. At least one worker slot is reserved from predictions, so set the job limit to at least two to use this feature. Prediction can transfer an entire file that the user never plays. Disabling the toggle prevents new predictions and lets existing work finish or expire.
 
+## Publishing
+
+Every push to `main` runs the Release workflow. It publishes the Pi archive, Mac app, `RemoteTranscode-Jellyfin.zip` and `manifest.json` together in [GitHub Releases](https://github.com/clammet/jellyfin-remote-transcode/releases). No GitHub Pages configuration or separate manifest commit is required.
+
+The workflow appends the build number to the project's three-part plugin version and uses the Jellyfin.Controller dependency for the target ABI. The stable repository URL follows the latest release. Each manifest advertises one build and pins its ZIP URL and checksum to that release. Keep all four assets together when publishing manually.
+
 ## Verification
 
 Run `make check` for the plugin build, Rust formatting, Clippy and unit tests. On macOS this also checks the app’s property list and Swift sources. For the full suite, install Python 3, set `JELLYFIN` to the Jellyfin server executable and `JRT_FFMPEG` to Jellyfin FFmpeg with its matching ffprobe alongside it, then run `make integration`.
+
+To test a published build, set `JRT_TEST_REPOSITORY` to the trusted manifest URL above and run `python3 tests/jellyfin.py` with the same environment and a built worker. The test installs through Jellyfin's package API, checks the executable permission and restarts the disposable server before testing playback.
 
 The tests generate temporary videos and run a disposable server and worker on loopback. They decode real HLS responses, exercise queue and episode prediction, check that failures never launch local playback transcoding, and verify direct play during an outage. The transport test withholds half an upload to test early segment delivery, concurrent seeks and adoption of an in-progress job. It checks the app’s status feed during these operations, pause and resume, cancellation and shutdown.
 

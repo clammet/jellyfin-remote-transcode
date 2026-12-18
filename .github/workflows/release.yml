@@ -8,21 +8,34 @@ permissions:
   contents: read
 
 jobs:
-  raspberry-pi:
+  linux:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plugin.outputs.version }}
     env:
       RUSTUP_TOOLCHAIN: stable
+      DOTNET_NOLOGO: 'true'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: 10.0.x
-      - run: rustup target add aarch64-unknown-linux-musl
-      - run: make package-pi
+      - run: rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+      - name: Build the Pi package and Linux bridges
+        id: plugin
+        run: |
+          version="$(dotnet msbuild plugin -getProperty:Version).$((GITHUB_RUN_NUMBER + 1))"
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          make package-pi DOTNET_FLAGS="-p:Version=$version"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld make transport JRT_TARGET=x86_64-unknown-linux-musl
+          cp transport/target/x86_64-unknown-linux-musl/release/jrt dist/jrt-linux-x64
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: raspberry-pi
-          path: dist/RemoteTranscode-Linux-arm64.tar.gz
+          name: linux
+          path: |
+            dist/RemoteTranscode-Linux-arm64.tar.gz
+            dist/jrt-linux-x64
           if-no-files-found: error
 
   macos:
@@ -44,7 +57,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [raspberry-pi, macos]
+    needs: [linux, macos]
     runs-on: ubuntu-24.04
     concurrency:
       group: publish-release
@@ -52,18 +65,26 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release
           merge-multiple: true
-      - name: Publish both packages
+      - name: Package the Jellyfin repository
+        env:
+          PLUGIN_VERSION: ${{ needs.linux.outputs.version }}
+        run: python3 scripts/package-plugin.py release "$GITHUB_REPOSITORY" "$PLUGIN_VERSION"
+      - name: Publish packages and catalog together
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           build=$((GITHUB_RUN_NUMBER + 1))
           tag="build-$build"
-          assets=(release/RemoteTranscode-Linux-arm64.tar.gz release/RemoteTranscode-macOS-arm64.zip)
+          assets=(release/RemoteTranscode-Linux-arm64.tar.gz release/RemoteTranscode-macOS-arm64.zip
+                  release/RemoteTranscode-Jellyfin.zip release/manifest.json)
           for asset in "${assets[@]}"; do test -s "$asset"; done
 
           # Builds can finish out of order. Keep the highest published build as Latest.
@@ -80,5 +101,6 @@ jobs:
             fi
           else
             gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" \
-              --title "Remote Transcode build $build" --notes "Built from $GITHUB_SHA." --latest="$latest"
+              --title "Remote Transcode build $build" --latest="$latest" \
+              --notes "Built from $GITHUB_SHA. [Install through the Jellyfin dashboard](https://github.com/$GH_REPO#install-from-the-jellyfin-dashboard)."
           fi

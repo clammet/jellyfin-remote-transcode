@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import platform
 import secrets
 import shutil
 import socket
@@ -12,7 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 ROOT = Path(__file__).resolve().parents[1]
 JRT = ROOT / "transport/target/release/jrt"
@@ -84,10 +85,13 @@ os.execv(ffmpeg, [ffmpeg, *args])
 def run(folder):
     port = free_port()
     endpoint = f"127.0.0.1:{free_port()}"
-    plugins = folder / "data/plugins/RemoteTranscode"
-    plugins.mkdir(parents=True)
-    shutil.copy2(JRT, plugins)
-    shutil.copy2(DLL, plugins)
+    repository = os.environ.get("JRT_TEST_REPOSITORY")
+    plugins = folder / "data/plugins"
+    if not repository:
+        manual = plugins / "RemoteTranscode"
+        manual.mkdir(parents=True)
+        bridge = Path(shutil.copy2(JRT, manual))
+        shutil.copy2(DLL, manual)
     config = folder / "config"
     config.mkdir()
     (config / "network.xml").write_text(
@@ -173,7 +177,8 @@ def run(folder):
 
     local = folder / "server/calls.jsonl"
     worker_log = folder / "worker.log"
-    with process([JRT, "serve", endpoint], worker_log, worker_env), process(server, folder / "server.log", env) as instance:
+    with process([JRT, "serve", endpoint], worker_log, worker_env), ExitStack() as server_stack:
+        instance = server_stack.enter_context(process(server, folder / "server.log", env))
         until(started, 60)
         password = secrets.token_hex(16)
         api("Startup/User")
@@ -181,6 +186,19 @@ def run(folder):
         api("Startup/Complete", {})
         login = api("Users/AuthenticateByName", {"Username": "test", "Pw": password})
         auth += f', Token="{login["AccessToken"]}"'
+        if repository:
+            api("Repositories", [{"Name": "Test", "Url": repository, "Enabled": True}])
+            package = api("Packages/Remote%20Transcode")
+            version = package["versions"][0]["version"]
+            api("Packages/Installed/Remote%20Transcode", {}, assemblyGuid=package["guid"], version=version)
+            system = "osx" if sys.platform == "darwin" else "linux"
+            arch = "x64" if platform.machine() == "x86_64" else "arm64"
+            bridge = plugins / f"Remote Transcode_{version}" / f"jrt-{system}-{arch}"
+            assert os.access(bridge, os.X_OK), bridge
+            server_stack.close()
+            instance = server_stack.enter_context(process(server, folder / "server.log", env))
+            until(started, 60)
+            print(f"Installed Remote Transcode {version} from {repository} and restarted Jellyfin")
         api("web/ConfigurationPage", name="Remote Transcode")
         settings = api(CONFIG)
         assert not settings["Enabled"]
@@ -223,10 +241,10 @@ def run(folder):
             api(f"Videos/{second}/stream.mp4", MediaSourceId=second, PlaySessionId=secrets.token_hex(16),
                 VideoCodec="h264", AudioCodec="aac", VideoBitRate=450000, MaxWidth=256,
                 AllowVideoStreamCopy=False, AllowAudioStreamCopy=False, EnableAutoStreamCopy=False)
-        (plugins / "jrt").rename(plugins / "jrt.missing")
+        missing = bridge.rename(bridge.with_suffix(".missing"))
         with expect_failure():
             segment(first, secrets.token_hex(16))
-        (plugins / "jrt.missing").rename(plugins / "jrt")
+        missing.rename(bridge)
         assert json.loads(local.read_text()) == native_args
         assert worker_log.read_text().count("FFmpeg running") == 3
 

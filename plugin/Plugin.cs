@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
 using MediaBrowser.Controller;
@@ -31,7 +32,22 @@ public sealed class Plugin : BasePlugin<Configuration>, IHasWebPages
     }
 
     internal static Plugin? Instance { get; private set; }
-    internal static string Bridge => Path.Combine(Path.GetDirectoryName(typeof(Plugin).Assembly.Location)!, "jrt");
+    internal static string Bridge { get; } = FindBridge();
+
+    private static string FindBridge()
+    {
+        var directory = Path.GetDirectoryName(typeof(Plugin).Assembly.Location)!;
+        // Manual packages contain a single native jrt. The catalog ZIP serves all hosts.
+        var native = Path.Combine(directory, "jrt");
+        if (File.Exists(native))
+        {
+            return native;
+        }
+
+        var os = OperatingSystem.IsLinux() ? "linux" : OperatingSystem.IsMacOS() ? "osx" : "unsupported";
+        return Path.Combine(directory, $"jrt-{os}-{RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()}");
+    }
+
     public override string Name => "Remote Transcode";
     public override Guid Id => new("ce6c4aeb-57d3-4b58-84c7-3bef893a96bd");
     public override string Description => "Send local-file HLS jobs to a remote FFmpeg worker.";
