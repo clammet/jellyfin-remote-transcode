@@ -17,6 +17,9 @@ namespace Jellyfin.Plugin.RemoteTranscode;
 public sealed class Configuration : BasePluginConfiguration
 {
     public bool Enabled { get; set; }
+    public bool UseSubtitleFFmpeg { get; set; }
+    [XmlIgnore]
+    public bool SubtitleFFmpegAvailable => File.Exists(Plugin.SubtitleFFmpeg);
     public bool PredictiveTranscode { get; set; }
     public string Worker { get; set; } = "127.0.0.1:9876";
 
@@ -60,6 +63,7 @@ public sealed class Plugin : BasePlugin<Configuration>, IHasWebPages, IHasEmbedd
     public string ImageResourceName => "RemoteTranscode.svg";
     internal static Plugin? Instance { get; private set; }
     internal static string Bridge { get; } = FindBridge();
+    internal static string? SubtitleFFmpeg { get; } = FindSubtitleFFmpeg();
     internal string KeyPath => Path.ChangeExtension(ConfigurationFilePath, ".key");
 
     public override void UpdateConfiguration(BasePluginConfiguration configuration)
@@ -115,6 +119,22 @@ public sealed class Plugin : BasePlugin<Configuration>, IHasWebPages, IHasEmbedd
         }
     }
 
+    private static string? FindSubtitleFFmpeg()
+    {
+        // Only the server operator can choose an executable. The dashboard can
+        // opt into it, but cannot supply an arbitrary command or media path.
+        var path = Environment.GetEnvironmentVariable("JRT_SUBTITLE_FFMPEG");
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            return Path.IsPathFullyQualified(path) ? path : null;
+        }
+
+        // Jellyfin's Linux packages and official container install outside PATH.
+        return OperatingSystem.IsLinux()
+            ? Path.Combine(Path.GetPathRoot(AppContext.BaseDirectory)!, "usr", "lib", "jellyfin-ffmpeg", "ffmpeg")
+            : null;
+    }
+
     private static string FindBridge()
     {
         var directory = Path.GetDirectoryName(typeof(Plugin).Assembly.Location)!;
@@ -148,10 +168,11 @@ public sealed class ServiceRegistrator : IPluginServiceRegistrator
         var native = services.Last(d => !d.IsKeyedService && d.ServiceType == typeof(ITranscodeManager));
         var canRoute = native.ImplementationType?.FullName == "MediaBrowser.MediaEncoding.Transcoding.TranscodeManager";
         services.Remove(native);
-        // Only command generation and process launch need the adapter. All other
-        // consumers (especially Jellyfin startup probes) keep the real encoder.
+        // Keep the global encoder (including Jellyfin's startup probes) unchanged.
         services.AddHttpContextAccessor();
         services.AddSingleton<RoutedEncoder>();
+        RegisterExtractor<ISubtitleEncoder>(services, "MediaBrowser.MediaEncoding.Subtitles.SubtitleEncoder");
+        RegisterExtractor<IAttachmentExtractor>(services, "MediaBrowser.MediaEncoding.Attachments.AttachmentExtractor");
         services.Replace(ServiceDescriptor.Singleton<EncodingHelper>(provider =>
             ActivatorUtilities.CreateInstance<EncodingHelper>(provider, provider.GetRequiredService<RoutedEncoder>())));
         services.AddSingleton<QueueCapture>();
@@ -174,5 +195,22 @@ public sealed class ServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<ITranscodeManager>(provider =>
             ActivatorUtilities.CreateInstance<RemoteManager>(provider,
                 provider.GetRequiredKeyedService<ITranscodeManager>(native), canRoute));
+    }
+
+    private static void RegisterExtractor<T>(IServiceCollection services, string stockType) where T : class
+    {
+        var descriptor = services.LastOrDefault(d => !d.IsKeyedService && d.ServiceType == typeof(T));
+        if (descriptor?.ImplementationType is not { } type || type.FullName != stockType
+            || Plugin.SubtitleFFmpeg is not { } path || !File.Exists(path))
+        {
+            return;
+        }
+
+        // Only the stock extractors get this adapter. In particular they never
+        // inherit the playback manager's async-local bridge selection.
+        var index = services.IndexOf(descriptor);
+        services[index] = ServiceDescriptor.Describe(typeof(T), provider =>
+            ActivatorUtilities.CreateInstance(provider, type,
+                new RoutedEncoder(provider.GetRequiredService<IMediaEncoder>(), null, path)), descriptor.Lifetime);
     }
 }
