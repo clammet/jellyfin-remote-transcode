@@ -50,10 +50,12 @@ On Apple silicon with macOS 14 or later, download and unzip [`RemoteTranscode-ma
 
 To build locally on macOS 14 or later, install Rust and the Xcode command line tools and run `make app`. This produces **`dist/Remote Transcode.app`** with its own copy of the worker. A native Mac `make package` also builds the app alongside the server archive. The app alone needs no .NET SDK.
 
-1. Move the app to Applications and open it. If macOS says Apple could not verify the app, click **Done**. Only if you trust the download, go to **System Settings → Privacy & Security**, click **Open Anyway** for Remote Transcode and confirm ([Apple's instructions](https://support.apple.com/en-us/102445)). Once the app opens, click the TV icon in the menu bar and choose **Settings**.
+1. Move the app to Applications and open it. If macOS says Apple could not verify the app, click **Done**. Only if you trust the download, go to **System Settings → Privacy & Security**, click **Open Anyway** for Remote Transcode and confirm ([Apple's instructions](https://support.apple.com/en-us/102445)). Once the app opens, click the Wi-Fi symbol inside two circular arrows in the menu bar and choose **Settings**.
 2. Paste an existing key or click **Generate Key** and **Copy Key**. The app saves the key in plain text in local preferences. Paste the copied value into **JRT key** in the Jellyfin plugin settings.
 3. For a remote Jellyfin server, replace `127.0.0.1` with the Mac’s private IP address. Use the same address and port in the plugin. Choose a stream limit. On Apple silicon, check **Automatically update Jellyfin FFmpeg** to download and use Jellyfin’s latest `macarm64` build. You can also use the detected Homebrew FFmpeg or click **Choose** for a custom executable.
 4. Click **Save & Start**. The worker starts whenever the app opens. Enable **Open at Login** in the menu bar to start it when you sign in to macOS. If macOS requests approval, follow the link to Login Items in System Settings.
+
+The menu bar icon is dim when the worker is off. The Wi-Fi symbol fills in during active jobs. A warning triangle indicates an error.
 
 Click the icon to see the listener, active streams, predictions and occupied slots. Each job shows upload progress and segments sent. When FFmpeg reports timing, the app also shows encoding speed and an estimated percentage of the requested encode, accounting for a seek. A full upload can finish well before encoding. Stream numbers are local to this worker session. The server keeps the original media paths private.
 

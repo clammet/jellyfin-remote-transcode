@@ -9,7 +9,11 @@ struct RemoteTranscode: App {
         MenuBarExtra {
             Dashboard(worker: worker)
         } label: {
-            Label("Remote Transcode", systemImage: symbol)
+            Label {
+                Text("Remote Transcode")
+            } icon: {
+                menuBarIcon
+            }
         }
         .menuBarExtraStyle(.window)
 
@@ -19,11 +23,12 @@ struct RemoteTranscode: App {
         .windowResizability(.contentSize)
     }
 
-    private var symbol: String {
+    private var menuBarIcon: Image {
         switch worker.state {
-        case .failed: "exclamationmark.triangle"
-        case .listening: worker.snapshot?.streams.isEmpty == false ? "play.tv.fill" : "play.tv"
-        default: "tv"
+        case .failed: Image(systemName: "exclamationmark.triangle")
+        case .listening: Image(nsImage: worker.snapshot?.streams.isEmpty == false
+            ? MenuBarIcon.active : MenuBarIcon.listening)
+        default: Image(nsImage: MenuBarIcon.offline)
         }
     }
 }
