@@ -19,6 +19,9 @@ public sealed class Configuration : BasePluginConfiguration
     public bool Enabled { get; set; }
     public bool UseSubtitleFFmpeg { get; set; }
     public bool SimplifyAssEffects { get; set; }
+    // Existing installations with simplification enabled still apply it to all devices.
+    public bool SimplifyAssSelectedOnly { get; set; }
+    public string[] SimplifyAssDeviceIds { get; set; } = [];
     [XmlIgnore]
     public bool SubtitleFFmpegAvailable => File.Exists(Plugin.SubtitleFFmpeg);
     public bool PredictiveTranscode { get; set; }

@@ -103,7 +103,9 @@ If a server-side FFmpeg wrapper blocks extraction, open **Remote Transcode**, se
 
 The option appears when the plugin finds the standard Jellyfin FFmpeg installation on Linux, including the official container. For another installation, set `JRT_SUBTITLE_FFMPEG` in the Jellyfin server environment to the full path of a trusted FFmpeg executable and restart Jellyfin.
 
-If a player crashes during heavily layered karaoke, update the worker and plugin together, then enable **Simplify layered ASS subtitle effects** under **Remote Transcode**. This is off by default. It applies to all clients requesting separate ASS tracks while remote transcoding is enabled. Restart playback to fetch the new track.
+If a player crashes during heavily layered karaoke, open **Dashboard → Plugins → Remote Transcode** and set **Simplify layered ASS subtitle effects** to **Selected devices only**. Check the affected device, save and restart playback. If it is missing, sign in on that device and select **Refresh devices**. This requires remote transcoding to be enabled and a worker from build 10 or later.
+
+Selections follow Jellyfin device IDs across users. Other devices, including unidentified clients, receive the original track. An empty selection simplifies nothing. If an app reinstall changes the device ID, select the new entry. **Disabled** is the default. **All devices** keeps the original global behavior for installations that already enabled this option.
 
 The worker collapses repeated clipped copies of the same line into one positioned line and removes animated letters or syllables when the complete text is already underneath. Normal karaoke timing on other lines, dialogue and signs are left alone. This targets two common effects and cannot guarantee a bitmap limit for arbitrary ASS scripts.
 

@@ -120,9 +120,9 @@ def run(folder):
               "-d", folder / "data", "-C", folder / "cache", "-c", config, "-l", folder / "logs"]
     auth = 'MediaBrowser Client="JRT", Device="Test", DeviceId="jrt", Version="1"'
 
-    def api(path, body=None, **params):
+    def api(path, body=None, *, authorization=None, **params):
         url = f"http://127.0.0.1:{port}/{path}?" + urllib.parse.urlencode(params)
-        request = urllib.request.Request(url, headers={"Authorization": auth, "Content-Type": "application/json"},
+        request = urllib.request.Request(url, headers={"Authorization": authorization or auth, "Content-Type": "application/json"},
                                          data=json.dumps(body).encode() if body is not None else None)
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
@@ -213,7 +213,8 @@ def run(folder):
         settings = api(CONFIG)
         assert not settings["Enabled"] and not settings["HasSavedKey"] and not settings["HasEnvironmentKey"]
         assert settings["SubtitleFFmpegAvailable"] and not settings["UseSubtitleFFmpeg"]
-        assert not settings["SimplifyAssEffects"]
+        assert not settings["SimplifyAssEffects"] and not settings["SimplifyAssSelectedOnly"]
+        assert settings["SimplifyAssDeviceIds"] == []
         assert settings["EnableTranscodeReuse"] and settings["MaxCacheSizeGiB"] == 4
         assert settings["CacheRetentionMinutes"] == 1440
         image = api(f"{PLUGIN}/{settings['PluginVersion']}/Image")
@@ -296,13 +297,16 @@ def run(folder):
         assert worker_log.read_text().count("FFmpeg running") == 3
 
         # Restart with a service key and clear the plugin override before the next jobs.
+        api(CONFIG, dict(settings, SimplifyAssEffects=True, SimplifyAssSelectedOnly=True,
+                         SimplifyAssDeviceIds=["jrt", "offline"]))
         server_stack.close()
         instance = server_stack.enter_context(process(server, folder / "server.log", dict(env, JRT_KEY=key)))
         until(started, 60)
         settings = api(CONFIG)
         assert settings["MaxCacheSizeGiB"] == 2 and settings["CacheRetentionMinutes"] == 2160
         assert settings["HasSavedKey"] and settings["HasEnvironmentKey"]
-        api(CONFIG, dict(settings, ClearJrtKey=True))
+        assert settings["SimplifyAssSelectedOnly"] and settings["SimplifyAssDeviceIds"] == ["jrt", "offline"]
+        api(CONFIG, dict(settings, ClearJrtKey=True, SimplifyAssEffects=False))
         assert not api(CONFIG)["HasSavedKey"] and not key_file.exists()
 
         # No queue supplied. Jellyfin's episode order should provide the next video.
@@ -345,14 +349,32 @@ def run(folder):
         track_url = f"{source}/Subtitles/2/0/Stream.ass"
         original = api(track_url)
         assert original.count(b"Layered, text") == 16 and original.count(b"\\move(") == 4
+        # Same account and display name, different device IDs. Use the device list
+        # the dashboard sees and test requests that send only a login token.
+        other = api("Users/AuthenticateByName", {"Username": "test", "Pw": password},
+                    authorization='MediaBrowser Client="JRT", Device="Test", DeviceId="jrt-web", Version="1"')
+        other_auth = f'MediaBrowser Token="{other["AccessToken"]}"'
+        device_ids = {device["Id"] for device in api("Devices")["Items"]}
+        assert {"jrt", "jrt-web"} <= device_ids
         api(CONFIG, dict(api(CONFIG), SimplifyAssEffects=True))
         for url in (track_url, f"{source}/Subtitles/2/Stream.ass"):
             filtered = api(url)
             assert filtered.count(b"Layered, text") == 1 and b"\\clip(" not in filtered
             assert b"\\move(" not in filtered and b"Stay" in filtered and b"Embedded dialogue" in filtered
+            assert api(url, authorization=other_auth) == original
+        assert api(track_url, authorization=f'MediaBrowser Token="{login["AccessToken"]}"') == filtered
         api(CONFIG, dict(api(CONFIG), Worker=f"127.0.0.1:{free_port()}"))
         with expect_failure({503}):
             api(track_url)
+        assert api(track_url, authorization=other_auth) == original
+        api(CONFIG, dict(api(CONFIG), SimplifyAssDeviceIds=[]))
+        assert api(track_url) == original
+        # An older configuration has only the original global toggle.
+        legacy = api(CONFIG)
+        del legacy["SimplifyAssSelectedOnly"], legacy["SimplifyAssDeviceIds"]
+        api(CONFIG, dict(legacy, Worker=endpoint))
+        assert api(track_url, authorization=other_auth) == filtered
+        api(CONFIG, dict(api(CONFIG), Worker=f"127.0.0.1:{free_port()}"))
         assert b"Embedded dialogue" in api(f"{source}/Subtitles/3/0/Stream.subrip")
         assert api(f"{source}/Attachments/4") == font.read_bytes()
         api(CONFIG, dict(api(CONFIG), SimplifyAssEffects=False, Worker=endpoint))

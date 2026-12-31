@@ -28,6 +28,18 @@ internal sealed class AssSubtitles(ILogger<AssSubtitles> log) : IAsyncActionFilt
             return;
         }
 
+        if (config.SimplifyAssSelectedOnly)
+        {
+            // The same URL can return different tracks, even for one user.
+            context.HttpContext.Response.Headers.CacheControl = "private, no-store";
+            var deviceId = context.HttpContext.User.FindFirst("Jellyfin-DeviceId")?.Value;
+            if (string.IsNullOrWhiteSpace(deviceId)
+                || config.SimplifyAssDeviceIds?.Contains(deviceId, StringComparer.Ordinal) != true)
+            {
+                return;
+            }
+        }
+
         var aborted = context.HttpContext.RequestAborted;
         await using var source = file.FileStream;
         try

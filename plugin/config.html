@@ -2,7 +2,7 @@
 <html>
 <head><title>Remote Transcode</title></head>
 <body>
-<div id="remoteTranscodePage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
+<div id="remoteTranscodePage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox,emby-select">
     <div data-role="content">
         <div class="content-primary">
             <h1 style="display:flex;align-items:center;gap:.35em">
@@ -35,11 +35,25 @@
                     </label>
                     <p class="fieldDescription">Use this if the server's FFmpeg wrapper blocks extraction. While remote transcoding is enabled, Jellyfin uses its installed FFmpeg or JRT_SUBTITLE_FFMPEG for subtitles and attachments. Playback transcodes still require the worker.</p>
                 </div>
-                <label class="checkboxContainer">
-                    <input is="emby-checkbox" type="checkbox" id="jrtSimplifyAss">
-                    <span>Simplify layered ASS subtitle effects</span>
-                </label>
-                <p class="fieldDescription">For players that crash during karaoke. While remote transcoding is enabled, the worker simplifies stacked gradients and animated letter overlays in separately served ASS tracks for all clients. Requires an updated worker, even for cached video. Original files stay unchanged.</p>
+                <div class="selectContainer">
+                    <select is="emby-select" id="jrtSimplifyAss" label="Simplify layered ASS subtitle effects">
+                        <option value="off">Disabled</option>
+                        <option value="all">All devices</option>
+                        <option value="selected">Selected devices only</option>
+                    </select>
+                    <div class="fieldDescription">For players that crash during karaoke. While remote transcoding is enabled, the worker simplifies gradients and animated letters in separately served ASS tracks. Requires an updated worker, even for cached video. Original files stay unchanged.</div>
+                </div>
+                <div id="jrtAssDevices" hidden>
+                    <template id="jrtDeviceRow">
+                        <label class="checkboxContainer">
+                            <input is="emby-checkbox" type="checkbox">
+                            <span></span>
+                        </label>
+                    </template>
+                    <div id="jrtDeviceList" role="group" aria-label="Devices that need simplified ASS subtitles"></div>
+                    <p class="fieldDescription" id="jrtDeviceStatus" role="status"></p>
+                    <button is="emby-button" type="button" class="raised" id="jrtRefreshDevices">Refresh devices</button>
+                </div>
                 <label class="checkboxContainer">
                     <input is="emby-checkbox" type="checkbox" id="jrtPredict">
                     <span>Predictive transcode</span>
@@ -82,6 +96,62 @@
         reuse.addEventListener('change', updateCacheFields);
         const subtitleFFmpeg = page.querySelector('#jrtSubtitleFFmpeg');
         const simplifyAss = page.querySelector('#jrtSimplifyAss');
+        const deviceOptions = page.querySelector('#jrtAssDevices');
+        const deviceList = page.querySelector('#jrtDeviceList');
+        const deviceStatus = page.querySelector('#jrtDeviceStatus');
+        const refreshDevices = page.querySelector('#jrtRefreshDevices');
+        let selectedDevices = new Set();
+        function updateDeviceStatus() {
+            deviceStatus.textContent = selectedDevices.size
+                ? 'Only checked devices receive simplified subtitles, for every user on that device.'
+                : 'No devices selected. All devices will receive the original subtitles.';
+        }
+        async function loadDevices() {
+            if (refreshDevices.disabled) return;
+            refreshDevices.disabled = true;
+            deviceList.replaceChildren();
+            deviceStatus.textContent = 'Loading devices…';
+            try {
+                const result = await ApiClient.getJSON(ApiClient.getUrl('Devices'));
+                // Jellyfin lists the most recently active login first and can return multiple users per device.
+                const devices = new Map();
+                for (const device of result.Items) {
+                    if (!device.Id || devices.has(device.Id)) continue;
+                    const name = device.CustomName || device.Name || device.Id;
+                    const lastSeen = device.DateLastActivity && new Date(device.DateLastActivity).toLocaleString();
+                    devices.set(device.Id, [name, device.AppName, device.LastUserName, lastSeen].filter(Boolean).join(' · '));
+                }
+                for (const id of selectedDevices) {
+                    if (!devices.has(id)) devices.set(id, 'Previously selected device · ' + id);
+                }
+                const row = page.querySelector('#jrtDeviceRow').content.firstElementChild;
+                for (const [id, name] of devices) {
+                    const label = row.cloneNode(true);
+                    label.title = id;
+                    label.querySelector('span').textContent = name;
+                    const checkbox = label.querySelector('input');
+                    checkbox.checked = selectedDevices.has(id);
+                    checkbox.addEventListener('change', () => {
+                        if (checkbox.checked) selectedDevices.add(id);
+                        else selectedDevices.delete(id);
+                        updateDeviceStatus();
+                    });
+                    deviceList.append(label);
+                }
+                if (devices.size) updateDeviceStatus();
+                else deviceStatus.textContent = 'Sign in to Jellyfin on the device, then refresh this list.';
+            } catch {
+                deviceStatus.textContent = 'Could not load devices. Your selections are preserved. Try refreshing the list.';
+            } finally {
+                refreshDevices.disabled = false;
+            }
+        }
+        function updateAssMode() {
+            deviceOptions.hidden = simplifyAss.value !== 'selected';
+            if (!deviceOptions.hidden) loadDevices();
+        }
+        simplifyAss.addEventListener('change', updateAssMode);
+        refreshDevices.addEventListener('click', loadDevices);
         let savedKey, environmentKey;
         function updateKeyField() {
             const saved = savedKey && !clear.checked;
@@ -110,7 +180,9 @@
             updateCacheFields();
             page.querySelector('#jrtSubtitleOptions').hidden = !config.SubtitleFFmpegAvailable;
             subtitleFFmpeg.checked = config.UseSubtitleFFmpeg;
-            simplifyAss.checked = config.SimplifyAssEffects;
+            selectedDevices = new Set(config.SimplifyAssDeviceIds || []);
+            simplifyAss.value = !config.SimplifyAssEffects ? 'off' : config.SimplifyAssSelectedOnly ? 'selected' : 'all';
+            updateAssMode();
             savedKey = config.HasSavedKey;
             environmentKey = config.HasEnvironmentKey;
             page.querySelector('#jrtClearContainer').style.display = savedKey ? '' : 'none';
@@ -140,7 +212,9 @@
                     JrtKey: clear.checked ? '' : key.value,
                     ClearJrtKey: clear.checked,
                     UseSubtitleFFmpeg: subtitleFFmpeg.checked,
-                    SimplifyAssEffects: simplifyAss.checked,
+                    SimplifyAssEffects: simplifyAss.value !== 'off',
+                    SimplifyAssSelectedOnly: simplifyAss.value === 'selected',
+                    SimplifyAssDeviceIds: Array.from(selectedDevices),
                     PredictiveTranscode: predict.checked,
                     EnableTranscodeReuse: reuse.checked,
                     MaxCacheSizeGiB: cacheSize.valueAsNumber || 4,
