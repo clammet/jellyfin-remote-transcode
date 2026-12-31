@@ -213,6 +213,7 @@ def run(folder):
         settings = api(CONFIG)
         assert not settings["Enabled"] and not settings["HasSavedKey"] and not settings["HasEnvironmentKey"]
         assert settings["SubtitleFFmpegAvailable"] and not settings["UseSubtitleFFmpeg"]
+        assert not settings["SimplifyAssEffects"]
         assert settings["EnableTranscodeReuse"] and settings["MaxCacheSizeGiB"] == 4
         assert settings["CacheRetentionMinutes"] == 1440
         image = api(f"{PLUGIN}/{settings['PluginVersion']}/Image")
@@ -314,10 +315,20 @@ def run(folder):
         # Give a separate episode two text tracks and an identifiable font attachment.
         subtitle = folder / "dialogue.srt"
         subtitle.write_text("1\n00:00:01,000 --> 00:00:03,000\nEmbedded dialogue\n\n2\n00:00:16,000 --> 00:00:20,000\nLate cue\n")
+        styled = subtitle.with_suffix(".ass")
+        subprocess.run([FFMPEG, "-loglevel", "error", "-i", subtitle, styled], check=True)
+        with styled.open("a") as track:
+            for y in range(16):
+                track.write("Dialogue: 1,0:00:04.00,0:00:06.00,Default,,0,0,0,,"
+                            f"{{\\clip(0,{y},100,{y+1})\\pos(50,10)}}{{\\k30}}Layered, text\n")
+            track.write("Dialogue: 1,0:00:07.00,0:00:09.00,Default,,0,0,0,,{\\pos(60,20)}Stay\n")
+            for letter in "Stay":
+                track.write("Dialogue: 2,0:00:07.00,0:00:09.50,Default,,0,0,0,,"
+                            "{\\move(0,0,5,5)\\alpha&HFF&\\t(\\alpha&H00&)}" + letter + "\n")
         font = folder / "sample.ttf"
         font.write_bytes(secrets.token_bytes(256))
-        subprocess.run([FFMPEG, "-loglevel", "error", "-i", media / "Aurora.mp4", "-i", subtitle,
-                        "-map", "0", "-map", "1", "-map", "1", "-c", "copy", "-c:s:0", "ass",
+        subprocess.run([FFMPEG, "-loglevel", "error", "-i", media / "Aurora.mp4", "-i", styled, "-i", subtitle,
+                        "-map", "0", "-map", "1", "-map", "2", "-c", "copy",
                         "-attach", font, "-metadata:s:t", "mimetype=application/x-truetype-font",
                         season / "Test Series S01E03.mkv"], check=True)
         first, second, third = add_library("Shows", "tvshows", shows, "Episode", count=3)
@@ -331,9 +342,21 @@ def run(folder):
             api(f"{source}/Subtitles/2/0/Stream.ass")
         assert not extraction_log.exists()
         api(CONFIG, dict(api(CONFIG), UseSubtitleFFmpeg=True))
-        assert b"Embedded dialogue" in api(f"{source}/Subtitles/2/0/Stream.ass")
+        track_url = f"{source}/Subtitles/2/0/Stream.ass"
+        original = api(track_url)
+        assert original.count(b"Layered, text") == 16 and original.count(b"\\move(") == 4
+        api(CONFIG, dict(api(CONFIG), SimplifyAssEffects=True))
+        for url in (track_url, f"{source}/Subtitles/2/Stream.ass"):
+            filtered = api(url)
+            assert filtered.count(b"Layered, text") == 1 and b"\\clip(" not in filtered
+            assert b"\\move(" not in filtered and b"Stay" in filtered and b"Embedded dialogue" in filtered
+        api(CONFIG, dict(api(CONFIG), Worker=f"127.0.0.1:{free_port()}"))
+        with expect_failure({503}):
+            api(track_url)
         assert b"Embedded dialogue" in api(f"{source}/Subtitles/3/0/Stream.subrip")
         assert api(f"{source}/Attachments/4") == font.read_bytes()
+        api(CONFIG, dict(api(CONFIG), SimplifyAssEffects=False, Worker=endpoint))
+        assert api(track_url) == original
         with expect_failure():
             segment(third, secrets.token_hex(16), SubtitleStreamIndex=2, SubtitleMethod="Encode")
         decode(segment(third, secrets.token_hex(16), SubtitleStreamIndex=2, SubtitleMethod="External"))

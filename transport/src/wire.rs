@@ -23,6 +23,7 @@ pub const PLAYLIST: u8 = 7;
 pub const LOG: u8 = 8;
 pub const DONE: u8 = 9;
 pub const ERROR: u8 = 10;
+pub const STRIP_ASS: u8 = 11;
 
 type Cipher = Arc<Mutex<TransportState>>;
 pub struct Tx(OwnedWriteHalf, Cipher, Vec<u8>);

@@ -36,6 +36,11 @@
                     <p class="fieldDescription">Use this if the server's FFmpeg wrapper blocks extraction. While remote transcoding is enabled, Jellyfin uses its installed FFmpeg or JRT_SUBTITLE_FFMPEG for subtitles and attachments. Playback transcodes still require the worker.</p>
                 </div>
                 <label class="checkboxContainer">
+                    <input is="emby-checkbox" type="checkbox" id="jrtSimplifyAss">
+                    <span>Simplify layered ASS subtitle effects</span>
+                </label>
+                <p class="fieldDescription">For players that crash during karaoke. While remote transcoding is enabled, the worker simplifies stacked gradients and animated letter overlays in separately served ASS tracks for all clients. Requires an updated worker, even for cached video. Original files stay unchanged.</p>
+                <label class="checkboxContainer">
                     <input is="emby-checkbox" type="checkbox" id="jrtPredict">
                     <span>Predictive transcode</span>
                 </label>
@@ -76,6 +81,7 @@
         }
         reuse.addEventListener('change', updateCacheFields);
         const subtitleFFmpeg = page.querySelector('#jrtSubtitleFFmpeg');
+        const simplifyAss = page.querySelector('#jrtSimplifyAss');
         let savedKey, environmentKey;
         function updateKeyField() {
             const saved = savedKey && !clear.checked;
@@ -104,6 +110,7 @@
             updateCacheFields();
             page.querySelector('#jrtSubtitleOptions').hidden = !config.SubtitleFFmpegAvailable;
             subtitleFFmpeg.checked = config.UseSubtitleFFmpeg;
+            simplifyAss.checked = config.SimplifyAssEffects;
             savedKey = config.HasSavedKey;
             environmentKey = config.HasEnvironmentKey;
             page.querySelector('#jrtClearContainer').style.display = savedKey ? '' : 'none';
@@ -133,6 +140,7 @@
                     JrtKey: clear.checked ? '' : key.value,
                     ClearJrtKey: clear.checked,
                     UseSubtitleFFmpeg: subtitleFFmpeg.checked,
+                    SimplifyAssEffects: simplifyAss.checked,
                     PredictiveTranscode: predict.checked,
                     EnableTranscodeReuse: reuse.checked,
                     MaxCacheSizeGiB: cacheSize.valueAsNumber || 4,

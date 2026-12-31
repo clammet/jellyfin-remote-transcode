@@ -103,6 +103,12 @@ If a server-side FFmpeg wrapper blocks extraction, open **Remote Transcode**, se
 
 The option appears when the plugin finds the standard Jellyfin FFmpeg installation on Linux, including the official container. For another installation, set `JRT_SUBTITLE_FFMPEG` in the Jellyfin server environment to the full path of a trusted FFmpeg executable and restart Jellyfin.
 
+If a player crashes during heavily layered karaoke, update the worker and plugin together, then enable **Simplify layered ASS subtitle effects** under **Remote Transcode**. This is off by default. It applies to all clients requesting separate ASS tracks while remote transcoding is enabled. Restart playback to fetch the new track.
+
+The worker collapses repeated clipped copies of the same line into one positioned line and removes animated letters or syllables when the complete text is already underneath. Normal karaoke timing on other lines, dialogue and signs are left alone. This targets two common effects and cannot guarantee a bitmap limit for arbitrary ASS scripts.
+
+The plugin sends the requested track over a separate encrypted connection, including when video segments come from cache. This uses no video slot and leaves original files and Jellyfin's extraction cache intact. It cannot change subtitles read directly from a video file by the player. An unavailable or incompatible worker, invalid UTF-8, or a track over 16 MiB or 200,000 lines causes the ASS request to return HTTP 503 to avoid sending crash-prone subtitles. Other subtitle formats do not use this option.
+
 ## Hardware acceleration
 
 For a Raspberry Pi server and a Mac worker, select **Apple VideoToolBox** under **Dashboard → Playback → Transcoding** and check **Enable hardware encoding**. Select the input codecs for hardware decoding separately. Leave acceleration off for CPU transcoding on the worker.

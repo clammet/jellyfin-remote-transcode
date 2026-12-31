@@ -18,6 +18,7 @@ public sealed class Configuration : BasePluginConfiguration
 {
     public bool Enabled { get; set; }
     public bool UseSubtitleFFmpeg { get; set; }
+    public bool SimplifyAssEffects { get; set; }
     [XmlIgnore]
     public bool SubtitleFFmpegAvailable => File.Exists(Plugin.SubtitleFFmpeg);
     public bool PredictiveTranscode { get; set; }
@@ -193,10 +194,12 @@ public sealed class ServiceRegistrator : IPluginServiceRegistrator
             ActivatorUtilities.CreateInstance<EncodingHelper>(provider, provider.GetRequiredService<RoutedEncoder>())));
         services.AddSingleton<QueueCapture>();
         services.AddSingleton<VideoPlaylist>();
+        services.AddSingleton<AssSubtitles>();
         services.Configure<MvcOptions>(options =>
         {
             options.Filters.AddService<QueueCapture>();
             options.Filters.AddService<VideoPlaylist>();
+            options.Filters.AddService<AssSubtitles>();
         });
         services.AddSingleton<PredictionService>();
         // Preserve the original manager's lifetime and ownership. If another

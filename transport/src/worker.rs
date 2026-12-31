@@ -28,6 +28,7 @@ type Connection = (Tx, Rx);
 type Claims = Mutex<HashMap<Job, oneshot::Sender<Connection>>>;
 struct Worker {
     jobs: Semaphore,
+    subtitles: Semaphore,
     predictions: Semaphore,
     claims: Claims,
     status: Option<status::Jobs>,
@@ -54,6 +55,8 @@ pub async fn listen(addr: String, key: [u8; 32], limit: usize, managed: bool) ->
         .with_context(|| format!("could not listen on {addr}"))?;
     let worker = Arc::new(Worker {
         jobs: Semaphore::new(limit),
+        // A subtitle request must still work with every video slot occupied.
+        subtitles: Semaphore::new(2),
         // Leave a slot available for a normal start even if nothing is predicted correctly.
         predictions: Semaphore::new(limit - 1),
         claims: Mutex::default(),
@@ -105,6 +108,13 @@ pub async fn listen(addr: String, key: [u8; 32], limit: usize, managed: bool) ->
 async fn serve(worker: &Worker, sock: TcpStream, key: &[u8; 32]) -> Result<()> {
     let (mut tx, mut rx) = connect(sock, key, false).await?;
     let (kind, header) = timeout(Duration::from_secs(10), rx.recv()).await??;
+    if kind == STRIP_ASS && header.is_empty() {
+        let _permit = worker
+            .subtitles
+            .try_acquire()
+            .context("subtitle worker busy")?;
+        return timeout(Duration::from_secs(15), crate::ass::serve(tx, rx)).await?;
+    }
     ensure!(kind == REQUEST, "expected request");
     let Request {
         job,

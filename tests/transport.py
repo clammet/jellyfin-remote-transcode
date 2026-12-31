@@ -129,6 +129,18 @@ def run(folder):
                 assert 0 < stream["upload"] < 100
                 with bridge(slow, "seek", options=["-ss", "4", "-readrate", "8"], start=4) as second:
                     wait_streams(2, lambda _, seek: seek["duration"] == 20)
+                    # Separate ASS requests must work with both video slots occupied.
+                    # Cross multiple encrypted frame boundaries in both directions.
+                    key_file = folder / "worker.key"
+                    key_file.write_text(env["JRT_KEY"])
+                    ordinary = b"[Events]\n" + b"Dialogue: 0,0:00:01.00,0:00:02.00,Line,,0,0,0,,Hello\n" * 2600
+                    gradient = b"".join(
+                        (f"Dialogue: 1,0:00:02.00,0:00:03.00,Song,,0,0,0,,"
+                         f"{{\\pos(20,30)\\clip(0,{y},10,{y+1})}}Words\n").encode() for y in range(16))
+                    filtered = subprocess.run([JRT, "strip-ass", endpoint, "--key-file", key_file],
+                                              input=ordinary + gradient, capture_output=True, check=True,
+                                              env=dict(env, JRT_KEY=secrets.token_hex(32)), timeout=5).stdout
+                    assert filtered.startswith(ordinary) and filtered.count(b"Words") == 1
                     assert second.wait(10) == 0
                     decode("seek4.ts")
                     assert not (folder / "seek0.ts").exists()

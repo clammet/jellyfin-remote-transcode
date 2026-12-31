@@ -1,3 +1,4 @@
+mod ass;
 mod bridge;
 mod cache;
 mod job;
@@ -26,7 +27,7 @@ async fn main() -> Result<()> {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         line.trim_end().to_owned()
-    } else if matches!(mode.as_str(), "bridge" | "predict")
+    } else if matches!(mode.as_str(), "bridge" | "predict" | "strip-ass")
         && args.next_if(|arg| arg == "--key-file").is_some()
     {
         let path = args.next().context("missing key file path")?;
@@ -47,6 +48,7 @@ async fn main() -> Result<()> {
             result
         }
         "bridge" | "predict" => bridge::run(addr, key, mode == "predict", args.collect()).await,
+        "strip-ass" => ass::bridge(addr, key).await,
         _ => bail!("unknown mode"),
     }
 }
